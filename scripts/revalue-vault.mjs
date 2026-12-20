@@ -158,9 +158,11 @@ export function partitionAndBatchCards(cards) {
   return { tier1Batches, tier2Batches };
 }
 
-export async function fetchLiveFxRate({ fetchImpl = globalThis.fetch, fallbackRate = 0.78 } = {}) {
+export async function fetchLiveFxRate({ fetchImpl = globalThis.fetch, fallbackRate = 0.78, timeoutMs = 10000 } = {}) {
   try {
-    const res = await fetchImpl('https://api.frankfurter.dev/v1/latest?base=USD&symbols=GBP');
+    const res = await fetchImpl('https://api.frankfurter.dev/v1/latest?base=USD&symbols=GBP', {
+      signal: AbortSignal.timeout(timeoutMs)
+    });
     if (res && res.ok) {
       const data = await res.json();
       const rate = Number(data?.rates?.GBP);
@@ -171,7 +173,9 @@ export async function fetchLiveFxRate({ fetchImpl = globalThis.fetch, fallbackRa
   } catch (_) {}
 
   try {
-    const res = await fetchImpl('https://open.er-api.com/v6/latest/USD');
+    const res = await fetchImpl('https://open.er-api.com/v6/latest/USD', {
+      signal: AbortSignal.timeout(timeoutMs)
+    });
     if (res && res.ok) {
       const data = await res.json();
       const rate = Number(data?.rates?.GBP);
@@ -334,17 +338,16 @@ export function createProvider(name = 'gemini', config = {}) {
   if (name === 'local') {
     const endpoint = config.localUrl || process.env.LOCAL_LLM_URL || 'http://localhost:11434/v1/chat/completions';
     const model = config.model || process.env.LOCAL_LLM_MODEL || 'llama3.1';
-    const tavilyKey = config.tavilyKey || process.env.TAVILY_API_KEY || '';
+    const timeoutMs = typeof config.timeoutMs === 'number' ? config.timeoutMs : 60000;
 
     return {
       async estimateBatch({ cards, tier, fxRateUsdToGbp, requireRationale, statusMap }) {
-        if (!tavilyKey) {
-          console.warn('[revalue-vault] Local provider running without TAVILY_API_KEY — outputs tagged as "estimated".');
-        }
+        console.warn('[revalue-vault] Local provider does not have live web search wired yet — tagging outputs as "estimated".');
         const prompt = buildValuationPrompt(cards, { tier, fxRateUsdToGbp, requireRationale, statusMap });
         const res = await fetchImpl(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(timeoutMs),
           body: JSON.stringify({
             model,
             temperature: 0.1,
@@ -362,8 +365,8 @@ export function createProvider(name = 'gemini', config = {}) {
         const list = Array.isArray(parsed?.valuations) ? parsed.valuations : [];
         return list.map(item => ({
           ...item,
-          basis: tavilyKey ? item.basis : 'estimated',
-          sourceTitle: tavilyKey ? 'Local LLM · Web Search' : 'Local LLM (No Web Search)'
+          basis: 'estimated',
+          sourceTitle: 'Local LLM (No Web Search)'
         }));
       }
     };
@@ -372,6 +375,8 @@ export function createProvider(name = 'gemini', config = {}) {
   // Default: Gemini API with native Google Search Grounding + JSON Schema
   const apiKey = config.apiKey || process.env.GEMINI_API_KEY || '';
   const model = config.model || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const timeoutMs = typeof config.timeoutMs === 'number' ? config.timeoutMs : 60000;
+  const retryBaseMs = typeof config.retryBaseMs === 'number' ? config.retryBaseMs : 2000;
 
   return {
     async estimateBatch({ cards, tier, fxRateUsdToGbp, requireRationale, statusMap }) {
@@ -400,6 +405,7 @@ export function createProvider(name = 'gemini', config = {}) {
               'Content-Type': 'application/json',
               'x-goog-api-key': apiKey
             },
+            signal: AbortSignal.timeout(timeoutMs),
             body: JSON.stringify(body)
           });
 
@@ -418,17 +424,23 @@ export function createProvider(name = 'gemini', config = {}) {
           }
 
           const errText = await res.text().catch(() => '');
-          lastErr = new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 220)}`);
-          if ([429, 500, 502, 503, 504].includes(res.status) && attempt < 3) {
-            const backoff = (2000 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 500);
-            await sleep(backoff);
-            continue;
-          }
-          throw lastErr;
+          const httpErr = new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 220)}`);
+          httpErr.retryable = [429, 500, 502, 503, 504].includes(res.status);
+          throw httpErr;
         } catch (err) {
           lastErr = err;
-          if (attempt < 3 && /429|500|502|503|504|fetch failed|ECONNRESET/i.test(String(err.message))) {
-            await sleep(1500 * attempt);
+          const isRetryable = Boolean(
+            err && (
+              err.retryable === true ||
+              err instanceof SyntaxError ||
+              err.name === 'TimeoutError' ||
+              err.name === 'AbortError' ||
+              err instanceof TypeError
+            )
+          );
+          if (isRetryable && attempt < 3) {
+            const backoff = (retryBaseMs * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * Math.min(500, retryBaseMs));
+            await sleep(backoff);
             continue;
           }
           throw lastErr;
@@ -525,7 +537,7 @@ export async function runRevaluation({
   const { tier1Batches, tier2Batches } = partitionAndBatchCards(targets);
   const cardById = new Map(targets.map(c => [c.id, c]));
 
-  async function processBatches(batches, tier, requireRationale) {
+  async function processBatches(batches, tier, requireRationale, allowRetry = true) {
     for (let i = 0; i < batches.length; i++) {
       const batch = batches[i];
       try {
@@ -549,7 +561,7 @@ export async function runRevaluation({
             if (tier === 2 && mid >= 50 && !entry.rationale) {
               needsRationaleUpgrade.push(card);
             }
-          } else if (!requireRationale) {
+          } else if (allowRetry) {
             rejectedForRetry.push(card);
           } else {
             failed++;
@@ -565,14 +577,14 @@ export async function runRevaluation({
     }
   }
 
-  await processBatches(tier1Batches, 1, true);
-  await processBatches(tier2Batches, 2, false);
+  await processBatches(tier1Batches, 1, true, true);
+  await processBatches(tier2Batches, 2, false, true);
 
   // Automatic Tier 1 upgrade pass for any Tier 2 card landing at >= £50 Mid without rationale,
-  // plus one-shot retry for outlier-rejected cards
+  // plus one-shot retry for outlier-rejected cards from either tier
   const followUpCards = [...new Map([...needsRationaleUpgrade, ...rejectedForRetry].map(c => [c.id, c])).values()];
   if (followUpCards.length > 0) {
-    await processBatches(chunkArray(followUpCards, 2), 1, true);
+    await processBatches(chunkArray(followUpCards, 2), 1, true, false);
   }
 
   const evaluated = Object.keys(updates).length;

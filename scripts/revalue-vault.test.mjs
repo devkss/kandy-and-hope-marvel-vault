@@ -11,6 +11,7 @@ import {
   fetchLiveFxRate,
   extractSourceTitle,
   validateAndSanitizeEstimate,
+  createProvider,
   mergeValuations,
   loadVaultCatalog,
   runRevaluation
@@ -277,4 +278,109 @@ test('loadVaultCatalog reads the real repository catalog safely without mutation
   const { cards, statusMap } = loadVaultCatalog(process.cwd());
   assert.ok(cards.length >= 1142);
   assert.ok(Object.keys(statusMap).length >= 100);
+});
+
+test('runRevaluation retries Tier 1 outlier-rejected cards once before failing', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mv-t1retry-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'js'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'js', 'data.js'), `
+      window.VAULT_CARDS = [
+        { id: 't1-spike', display: 5, owner: 'Kandy', set: '2026 Topps Neon Marvel', cardNum: '#19', character: 'Daredevil', subset: 'Neon Parallel', parallel: 'Black Sparkle Foil', serial: '08/10', printRun: 10, missing: false, valLow: 0, valHigh: 0, tags: [] }
+      ];
+    `, 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'js', 'custom-cards.json'), JSON.stringify({ cards: [], deletedIds: [] }), 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'js', 'collection-status.json'), JSON.stringify({}), 'utf8');
+
+    let attempts = 0;
+    const mockProvider = {
+      async estimateBatch({ cards }) {
+        attempts++;
+        if (attempts === 1) {
+          return [{ id: cards[0].id, low: 5000, high: 99000, basis: 'estimated', note: 'Bogus spike' }];
+        }
+        return [{
+          id: cards[0].id,
+          low: 150,
+          high: 210,
+          basis: 'verified-comp',
+          note: 'Recovered comp',
+          rationale: 'Clean retry comp rationale for £50+ card.'
+        }];
+      }
+    };
+
+    const res = await runRevaluation({
+      repoRoot: tmpDir,
+      mode: 'unpriced',
+      dryRun: true,
+      providerOverride: mockProvider,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ rates: { GBP: 0.785 } }) }),
+      nowMs: Date.UTC(2026, 11, 20)
+    });
+    assert.equal(attempts, 2, 'Tier 1 outlier card must be retried once');
+    assert.equal(res.valuations.cards['t1-spike'].low, 150);
+    assert.equal(res.failed, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('gemini provider retries malformed JSON once, does not retry HTTP 400 mentioning 500, and sets fetch signal', async () => {
+  let seenSignal = null;
+  let jsonAttempts = 0;
+  const provRetry = createProvider('gemini', {
+    apiKey: 'fake-key',
+    delayMs: 0,
+    retryBaseMs: 1,
+    fetchImpl: async (_url, opts) => {
+      seenSignal = opts && opts.signal;
+      jsonAttempts++;
+      if (jsonAttempts === 1) {
+        return { ok: true, json: async () => ({ candidates: [{ content: { parts: [{ text: '{truncated' }] } }] }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [{
+            content: { parts: [{ text: JSON.stringify({ valuations: [{ id: 'x', low: 10, high: 15, basis: 'tier-comp', note: 'ok' }] }) }] }
+          }]
+        })
+      };
+    }
+  });
+  const okList = await provRetry.estimateBatch({ cards: [{ id: 'x', set: 'S', character: 'C' }], tier: 2, fxRateUsdToGbp: 0.78 });
+  assert.equal(jsonAttempts, 2, 'Malformed JSON must be retried');
+  assert.ok(seenSignal, 'fetch must receive AbortSignal timeout');
+  assert.equal(okList[0].low, 10);
+
+  let badReqAttempts = 0;
+  const prov400 = createProvider('gemini', {
+    apiKey: 'fake-key',
+    delayMs: 0,
+    retryBaseMs: 1,
+    fetchImpl: async () => {
+      badReqAttempts++;
+      return { ok: false, status: 400, text: async () => 'Invalid argument: max tokens 500 exceeded' };
+    }
+  });
+  await assert.rejects(() => prov400.estimateBatch({ cards: [{ id: 'x' }], tier: 2, fxRateUsdToGbp: 0.78 }), /HTTP 400/);
+  assert.equal(badReqAttempts, 1, 'HTTP 400 must never retry even if error body contains "500"');
+});
+
+test('local provider always tags output as estimated until live web search is implemented', async () => {
+  const localProv = createProvider('local', {
+    tavilyKey: 'tvly-fake-key',
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [{
+          message: { content: JSON.stringify({ valuations: [{ id: 'c1', low: 20, high: 30, basis: 'verified-comp', note: 'guess' }] }) }
+        }]
+      })
+    })
+  });
+  const out = await localProv.estimateBatch({ cards: [{ id: 'c1', set: 'S', character: 'C' }], tier: 2, fxRateUsdToGbp: 0.78 });
+  assert.equal(out[0].basis, 'estimated');
+  assert.doesNotMatch(out[0].sourceTitle, /Web Search$/);
 });

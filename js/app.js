@@ -3129,6 +3129,16 @@
             cache: 'no-store'
           }
         );
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          stopValuationPolling();
+          if (unpricedBtn) unpricedBtn.disabled = false;
+          if (fullBtn) fullBtn.disabled = false;
+          if (statusEl) {
+            statusEl.className = 'upload-status val-agent-status err';
+            statusEl.innerHTML = `🔒 Could not poll Actions run (HTTP ${res.status}) — check your token's <strong>Actions</strong> permission or <a href="${escHtml(actionsUrl)}" target="_blank" rel="noopener noreferrer">view progress directly on GitHub Actions ↗</a>.`;
+          }
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           const runs = Array.isArray(data && data.workflow_runs) ? data.workflow_runs : [];
@@ -5331,6 +5341,18 @@
       });
     }
 
+    ['status-val-low-input', 'status-val-high-input'].forEach(id => {
+      const inp = document.getElementById(id);
+      if (inp) {
+        inp.addEventListener('input', () => {
+          if (pendingValReset && currentModalCard) {
+            pendingValReset = false;
+            syncModalStatusUI(currentModalCard, pendingModalMissingState, true);
+          }
+        });
+      }
+    });
+
     document.getElementById('modal-toggle-status-btn').addEventListener('click', () => {
       if (!currentModalCard) return;
       const nextMissing = !pendingModalMissingState;
@@ -5346,16 +5368,20 @@
 
     document.getElementById('status-save-local-btn').addEventListener('click', () => {
       if (!currentModalCard) return;
+      const wasMissing = isCardMissing(currentModalCard);
       applyPendingCardStatus(currentModalCard);
       const nowMissing = isCardMissing(currentModalCard);
+      const newlyCollected = wasMissing && !nowMissing;
       syncModalStatusUI(currentModalCard, nowMissing, false);
       const msg = document.getElementById('modal-status-msg');
       msg.textContent = nowMissing
         ? '💾 Saved locally as Missing.'
-        : '🎉 Marked as Collected & saved locally!';
+        : (newlyCollected ? '🎉 Marked as Collected & saved locally!' : '💾 Value & details updated locally.');
       msg.className = 'upload-status ok';
-      showToast(nowMissing ? 'Marked as Missing' : `🎉 ${currentModalCard.character} (${currentModalCard.parallel}) marked as Collected!`);
-      if (!nowMissing) burstConfetti();
+      showToast(nowMissing
+        ? 'Marked as Missing'
+        : (newlyCollected ? `🎉 ${currentModalCard.character} (${currentModalCard.parallel}) marked as Collected!` : `💾 Updated ${currentModalCard.character} locally`));
+      if (newlyCollected) burstConfetti();
     });
 
     document.getElementById('status-save-gh-btn').addEventListener('click', async () => {
@@ -5366,8 +5392,10 @@
         openGHModal('Paste your GitHub token once to sync collection status to GitHub!');
         return;
       }
+      const wasMissing = isCardMissing(targetCard);
       applyPendingCardStatus(targetCard);
       const nowMissing = isCardMissing(targetCard);
+      const newlyCollected = wasMissing && !nowMissing;
       const btn = document.getElementById('status-save-gh-btn');
       const msg = document.getElementById('modal-status-msg');
       btn.disabled = true;
@@ -5376,15 +5404,23 @@
       msg.className = 'upload-status';
       try {
         await saveStatusOverridesToGitHub(
-          `Update card status (${nowMissing ? 'Missing' : 'Collected'}): ${targetCard.character} ${targetCard.parallel}`
+          nowMissing
+            ? `Update card status (Missing): ${targetCard.character} ${targetCard.parallel}`
+            : (newlyCollected
+                ? `Update card status (Collected): ${targetCard.character} ${targetCard.parallel}`
+                : `Update card details/value: ${targetCard.character} ${targetCard.parallel}`)
         );
         if (cardModalSession === session) {
           syncModalStatusUI(targetCard, nowMissing, false);
-          msg.textContent = '✅ Status saved to GitHub! Live site updates in ~30 seconds.';
+          msg.textContent = newlyCollected
+            ? '✅ Status saved to GitHub! Live site updates in ~30 seconds.'
+            : '✅ Value & details saved to GitHub! Live site updates in ~30 seconds.';
           msg.className = 'upload-status ok';
         }
-        showToast(nowMissing ? '☁️ Saved as Missing on GitHub' : `☁️ Marked ${targetCard.character} as Collected on GitHub!`);
-        if (!nowMissing) burstConfetti();
+        showToast(nowMissing
+          ? '☁️ Saved as Missing on GitHub'
+          : (newlyCollected ? `☁️ Marked ${targetCard.character} as Collected on GitHub!` : `☁️ Updated ${targetCard.character} on GitHub!`));
+        if (newlyCollected) burstConfetti();
       } catch (err) {
         if (cardModalSession === session) {
           msg.textContent = `❌ GitHub sync failed (saved locally instead): ${err.message}`;

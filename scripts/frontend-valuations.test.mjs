@@ -14,6 +14,7 @@ function loadAppContext(opts = {}) {
   const elements = new Map();
   function makeEl(id = '') {
     const classes = new Set();
+    const listeners = new Map();
     return {
       id,
       value: '',
@@ -41,7 +42,13 @@ function loadAppContext(opts = {}) {
       hasAttribute() { return false; },
       getClientRects() { return []; },
       focus() {},
-      addEventListener() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, evt = {}) {
+        (listeners.get(type) || []).forEach(fn => fn(evt));
+      },
       appendChild() {},
       insertBefore() {},
       remove() {},
@@ -63,6 +70,7 @@ function loadAppContext(opts = {}) {
     { id: 'c-base-priced', display: 3, owner: 'Kandy', set: '2026 Topps Chrome Marvel', cardNum: '#199', character: 'Wolverine', subset: 'Base', parallel: 'Gold Wave Refractor', serial: '12/50', printRun: 50, format: 'Hobby', odds: '1:120', valLow: 250, valHigh: 350, grade: 'ACE 10 Gem Mint', tags: ['ACE 10'], orientation: 'portrait', folder: 'display-3-chrome-hits', baseFilename: 'wolv_gold', recommendedPath: 'assets/cards/display-3-chrome-hits/wolv_gold.jpg', missing: false }
   ];
 
+  const docListeners = new Map();
   const sandbox = {
     console,
     Date,
@@ -83,7 +91,8 @@ function loadAppContext(opts = {}) {
     Error,
     Promise,
     HTMLElement: class HTMLElement {},
-    setTimeout,
+    Image: class Image {},
+    setTimeout: opts.setTimeoutImpl || setTimeout,
     clearTimeout,
     requestAnimationFrame: (fn) => fn(),
     cancelAnimationFrame() {},
@@ -100,7 +109,13 @@ function loadAppContext(opts = {}) {
       querySelectorAll: () => [],
       createElement: () => makeEl(),
       createDocumentFragment: () => ({ appendChild() {} }),
-      addEventListener() {},
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+      fireDomReady() {
+        (docListeners.get('DOMContentLoaded') || []).forEach(fn => fn());
+      },
       contains: () => true
     },
     window: {
@@ -137,8 +152,11 @@ function loadAppContext(opts = {}) {
     isOverrideMatchingBase,
     buildValuationSummaryText: typeof buildValuationSummaryText === 'function' ? buildValuationSummaryText : null,
     dispatchValuationWorkflow: typeof dispatchValuationWorkflow === 'function' ? dispatchValuationWorkflow : null,
+    pollValuationWorkflowRun: typeof pollValuationWorkflowRun === 'function' ? pollValuationWorkflowRun : null,
     openValInfoModal: typeof openValInfoModal === 'function' ? openValInfoModal : null,
     getEl: (id) => document.getElementById(id),
+    fireDomReady: () => document.fireDomReady(),
+    isPolling: () => (typeof valWorkflowPolling !== 'undefined' ? valWorkflowPolling : false),
     setPendingValReset: (v) => { if (typeof pendingValReset !== 'undefined') pendingValReset = v; }
   };`;
 
@@ -381,4 +399,72 @@ test('openCardModal keeps #modal-val-meta strictly hidden outside Estimated Valu
   assert.equal(ctx.getEl('modal-val-meta').hidden, false);
   assert.match(ctx.getEl('modal-val-meta').innerHTML, /eBay UK Sold/);
   assert.match(ctx.getEl('modal-val-meta').innerHTML, /Full Breakdown/);
+});
+
+test('typing into Low/High £ after clicking Reset cancels pendingValReset and saves typed value, without "Marked as Collected" copy on already-owned card', () => {
+  const ctx = loadAppContext();
+  ctx.fireDomReady();
+  const card = {
+    id: 'c-base-priced',
+    display: 3,
+    owner: 'Kandy',
+    set: '2026 Topps Chrome Marvel',
+    cardNum: '#199',
+    character: 'Wolverine',
+    subset: 'Base',
+    parallel: 'Gold Wave Refractor',
+    serial: '12/50',
+    printRun: 50,
+    format: 'Hobby',
+    odds: '1:120',
+    valLow: 250,
+    valHigh: 350,
+    grade: 'ACE 10 Gem Mint',
+    tags: [],
+    recommendedPath: 'assets/cards/display-3-chrome-hits/wolv_gold.jpg',
+    missing: false
+  };
+  ctx.state.valuations = {
+    version: 1,
+    cards: { 'c-base-priced': { low: 280, high: 360, basis: 'verified-comp', note: 'Auto', updatedAt: 2000 } }
+  };
+  ctx.state.statusOverrides['c-base-priced'] = { missing: false, serial: '12/50', valLow: 400, valHigh: 500, valManual: true, updatedAt: 3000 };
+
+  ctx.openCardModal(card, true);
+  ctx.getEl('status-reset-val-btn').dispatch('click');
+  // User changes mind and types a new manual value instead of saving the reset
+  ctx.getEl('status-val-low-input').value = '420';
+  ctx.getEl('status-val-low-input').dispatch('input');
+  ctx.getEl('status-val-high-input').value = '480';
+  ctx.getEl('status-val-high-input').dispatch('input');
+  ctx.getEl('status-save-local-btn').dispatch('click');
+
+  const saved = ctx.state.statusOverrides['c-base-priced'];
+  assert.equal(saved.valManual, true, 'Typing new Low/High after Reset must cancel pendingValReset and save manual value');
+  assert.equal(saved.valLow, 420);
+  assert.equal(saved.valHigh, 480);
+  assert.doesNotMatch(ctx.getEl('modal-status-msg').textContent, /Marked as Collected/i, 'Already-owned value edit must not announce Marked as Collected');
+});
+
+test('pollValuationWorkflowRun stops polling and re-enables buttons on HTTP 403/401', async () => {
+  const scheduled = [];
+  const ctx = loadAppContext({
+    setTimeoutImpl: (fn) => { scheduled.push(fn); return scheduled.length; },
+    fetchImpl: async (url) => {
+      if (String(url).includes('/dispatches')) return { ok: true, status: 204 };
+      return { ok: false, status: 403, json: async () => ({ message: 'Forbidden' }) };
+    }
+  });
+  ctx.state.gh = { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'github_pat_fake', hasWrite: true };
+
+  await ctx.dispatchValuationWorkflow('unpriced');
+  assert.equal(ctx.isPolling(), true);
+  assert.ok(scheduled.length > 0, 'Initial poll tick should be scheduled');
+
+  // Run the first poll tick -> receives HTTP 403 -> must stop polling & re-enable buttons
+  await scheduled[0]();
+  assert.equal(ctx.isPolling(), false, 'Polling must stop immediately on HTTP 403');
+  assert.equal(ctx.getEl('val-run-unpriced-btn').disabled, false);
+  assert.equal(ctx.getEl('val-run-full-btn').disabled, false);
+  assert.match(ctx.getEl('val-agent-status').innerHTML, /403|Actions/i);
 });
