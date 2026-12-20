@@ -3,6 +3,7 @@
 .gitattributes
 .gitignore
 docs
+scripts
 DESIGN.md
 README.md
 CARD_NAMING_GUIDE.csv

@@ -8,6 +8,7 @@ on:
       - 'DESIGN.md'
       - 'CARD_NAMING_GUIDE.csv'
       - 'docs/**'
+      - 'scripts/**'
   workflow_dispatch:
 
 permissions:

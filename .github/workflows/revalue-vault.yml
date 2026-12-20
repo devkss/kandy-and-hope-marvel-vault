@@ -1,0 +1,81 @@
+name: Revalue Vault Market Estimates
+
+on:
+  schedule:
+    # Quarterly at 06:00 UTC on the 1st of Jan, Apr, Jul, Oct
+    - cron: '0 6 1 1,4,7,10 *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Valuation scope (unpriced = £0 cards only, full = all owned non-manual cards, stale = unpriced + >90d old)'
+        type: choice
+        default: unpriced
+        options:
+          - unpriced
+          - full
+          - stale
+      max_cards:
+        description: 'Optional cap on cards to evaluate (leave blank for all matching cards)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: revalue-vault
+  cancel-in-progress: false
+
+jobs:
+  revalue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CF_SEND_TELEMETRY: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Run Gemini Search-grounded valuation engine
+        id: revalue
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          INPUT_MODE: ${{ github.event_name == 'schedule' && 'full' || inputs.mode || 'unpriced' }}
+          INPUT_MAX_CARDS: ${{ inputs.max_cards || '' }}
+        run: |
+          ARGS="--mode=${INPUT_MODE}"
+          if [ -n "${INPUT_MAX_CARDS}" ]; then
+            ARGS="${ARGS} --max-cards=${INPUT_MAX_CARDS}"
+          fi
+          echo "effective_mode=${INPUT_MODE}" >> "$GITHUB_OUTPUT"
+          node scripts/revalue-vault.mjs ${ARGS}
+
+      - name: Commit and push updated js/valuations.json
+        id: commit_vals
+        run: |
+          if [ -n "$(git status --porcelain js/valuations.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add js/valuations.json
+            TODAY=$(date -u +%Y-%m-%d)
+            git commit -m "chore(valuations): update market estimates (${{ steps.revalue.outputs.effective_mode }}, ${TODAY})"
+            git pull --rebase origin main
+            git push origin main
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No changes to js/valuations.json"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy updated valuations to Cloudflare
+        if: steps.commit_vals.outputs.changed == 'true'
+        run: npx -y cf@1.2.0 deploy .
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
