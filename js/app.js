@@ -1,10 +1,10 @@
 // ============================================================================
-// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.22)
+// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.23)
 // [DOC §2.1] Wrapped in an IIFE to keep global scope clean (zero dependencies).
 // See DESIGN.md at repository root — match any "[DOC §X.Y]" tag directly.
 // ============================================================================
 (function () {
-  const APP_VERSION = 'V1.22';
+  const APP_VERSION = 'V1.23';
   const ANIM_PREF_KEY = 'kh_vault_anim_paused_v1';
   const THEME_PREF_KEY = 'kh_vault_theme_v1';
   const VALID_TABS = new Set(['hope', 'chrome', 'neon', 'sapphire', 'explorer', 'sets', 'values']);
