@@ -72,7 +72,7 @@ test('selectTargetCards handles unpriced, full, and stale modes with Option 1 cu
   assert.deepEqual(staleIds, ['c-legacy-zero', 'c-custom-unpriced', 'c-auto-stale']);
 });
 
-test('partitionAndBatchCards separates Tier 1 high-value hits (1-3) and Tier 2 standard sets (1-15)', () => {
+test('partitionAndBatchCards separates Tier 1 high-value hits (1-2) and Tier 2 standard sets (1-5)', () => {
   const cards = [
     { id: 't1-slab', display: 3, set: '2026 Topps Chrome Marvel', subset: 'Base', character: 'Wolverine', grade: 'ACE 10 Gem Mint', printRun: 99, tags: [] },
     { id: 't1-auto', display: 120, set: '2026 Topps Chrome Marvel', subset: 'Artist Autographs', character: 'Spider-Man', printRun: null, tags: ['Autograph'] },
@@ -97,9 +97,9 @@ test('partitionAndBatchCards separates Tier 1 high-value hits (1-3) and Tier 2 s
 
   assert.deepEqual(new Set(t1Ids), new Set(['t1-slab', 't1-auto', 't1-case', 't1-low50', 't1-hope99']));
   assert.equal(t2Ids.length, 17);
-  for (const b of tier1Batches) assert.ok(b.length >= 1 && b.length <= 3);
+  for (const b of tier1Batches) assert.ok(b.length >= 1 && b.length <= 2);
   for (const b of tier2Batches) {
-    assert.ok(b.length >= 1 && b.length <= 15);
+    assert.ok(b.length >= 1 && b.length <= 5);
     const keys = new Set(b.map(c => `${c.set}|||${c.subset}`));
     assert.equal(keys.size, 1, 'Tier 2 batches must not mix set+subset');
   }
@@ -406,4 +406,82 @@ test('validateAndSanitizeEstimate preserves 550-char rationales and trims over-l
   assert.equal(resLong.ok, true);
   assert.ok(resLong.entry.rationale.length <= 700);
   assert.match(resLong.entry.rationale, /[.!?]$/, 'Over-length rationale must end cleanly at a sentence boundary');
+});
+
+test('runRevaluation runs batches with bounded concurrency and stops cleanly when timeBudgetMs is reached', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mv-conc-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'js'), { recursive: true });
+    const cards = Array.from({ length: 15 }, (_, i) => ({
+      id: `c-${i}`,
+      display: 102,
+      owner: 'Kandy',
+      set: '2026 Topps Chrome Marvel',
+      subset: 'Marvel Icons',
+      cardNum: `#${i + 1}`,
+      character: `Hero ${i}`,
+      parallel: 'Base',
+      serial: 'Unnumbered',
+      printRun: null,
+      missing: false,
+      valLow: 0,
+      valHigh: 0,
+      tags: []
+    }));
+    fs.writeFileSync(path.join(tmpDir, 'js', 'data.js'), `window.VAULT_CARDS = ${JSON.stringify(cards)};`, 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'js', 'custom-cards.json'), JSON.stringify({ cards: [], deletedIds: [] }), 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'js', 'collection-status.json'), JSON.stringify({}), 'utf8');
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const mockProvider = {
+      async estimateBatch({ cards: batch }) {
+        inFlight++;
+        if (inFlight > peakInFlight) peakInFlight = inFlight;
+        await new Promise(r => setTimeout(r, 25));
+        inFlight--;
+        return batch.map(c => ({ id: c.id, low: 5, high: 8, basis: 'verified-comp', note: 'ok' }));
+      }
+    };
+
+    const res = await runRevaluation({
+      repoRoot: tmpDir,
+      mode: 'unpriced',
+      dryRun: false,
+      concurrency: 3,
+      delayMs: 0,
+      providerOverride: mockProvider,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ rates: { GBP: 0.785 } }) }),
+      nowMs: Date.UTC(2026, 11, 20)
+    });
+    assert.ok(peakInFlight >= 2, `Expected parallel execution, peakInFlight was ${peakInFlight}`);
+    assert.equal(res.evaluated, 15);
+    assert.equal(res.failed, 0);
+
+    // Time-budget graceful checkpoint: should save partial progress and stop before starting later batches
+    let budgetBatches = 0;
+    const slowProvider = {
+      async estimateBatch({ cards: batch }) {
+        budgetBatches++;
+        await new Promise(r => setTimeout(r, 40));
+        return batch.map(c => ({ id: c.id, low: 6, high: 9, basis: 'tier-comp', note: 'saved before budget' }));
+      }
+    };
+    const resBudget = await runRevaluation({
+      repoRoot: tmpDir,
+      mode: 'full',
+      dryRun: false,
+      concurrency: 1,
+      delayMs: 0,
+      timeBudgetMs: 30,
+      providerOverride: slowProvider,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ rates: { GBP: 0.785 } }) }),
+      nowMs: Date.UTC(2026, 11, 20)
+    });
+    assert.equal(budgetBatches, 1, 'Should stop starting new batches once timeBudgetMs is exceeded');
+    assert.equal(resBudget.evaluated, 5);
+    assert.equal(resBudget.changed, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

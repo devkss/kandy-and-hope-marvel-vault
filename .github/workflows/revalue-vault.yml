@@ -30,7 +30,7 @@ concurrency:
 jobs:
   revalue:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       CF_SEND_TELEMETRY: "false"
     steps:
@@ -49,12 +49,12 @@ jobs:
           INPUT_MODE: ${{ github.event_name == 'schedule' && 'full' || inputs.mode || 'unpriced' }}
           INPUT_MAX_CARDS: ${{ inputs.max_cards || '' }}
         run: |
-          ARGS="--mode=${INPUT_MODE}"
+          ARGS=("--mode=${INPUT_MODE}" "--concurrency=4" "--time-budget-mins=25")
           if [ -n "${INPUT_MAX_CARDS}" ]; then
-            ARGS="${ARGS} --max-cards=${INPUT_MAX_CARDS}"
+            ARGS+=("--max-cards=${INPUT_MAX_CARDS}")
           fi
           echo "effective_mode=${INPUT_MODE}" >> "$GITHUB_OUTPUT"
-          node scripts/revalue-vault.mjs ${ARGS}
+          node scripts/revalue-vault.mjs "${ARGS[@]}"
 
       - name: Commit and push updated js/valuations.json
         id: commit_vals

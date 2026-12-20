@@ -145,14 +145,12 @@ export function partitionAndBatchCards(cards) {
 
   const tier1Batches = [];
   for (const group of t1Groups.values()) {
-    const ultraOrSlab = group.some(c => Boolean(c.grade) || (c.printRun != null && c.printRun <= 10));
-    const batchSize = ultraOrSlab ? 2 : 3;
-    tier1Batches.push(...chunkArray(group, batchSize));
+    tier1Batches.push(...chunkArray(group, 2));
   }
 
   const tier2Batches = [];
   for (const group of t2Groups.values()) {
-    tier2Batches.push(...chunkArray(group, 15));
+    tier2Batches.push(...chunkArray(group, 5));
   }
 
   return { tier1Batches, tier2Batches };
@@ -387,7 +385,7 @@ export function createProvider(name = 'gemini', config = {}) {
   // Default: Gemini API with native Google Search Grounding + JSON Schema
   const apiKey = config.apiKey || process.env.GEMINI_API_KEY || '';
   const model = config.model || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-  const timeoutMs = typeof config.timeoutMs === 'number' ? config.timeoutMs : 60000;
+  const timeoutMs = typeof config.timeoutMs === 'number' ? config.timeoutMs : 120000;
   const retryBaseMs = typeof config.retryBaseMs === 'number' ? config.retryBaseMs : 2000;
 
   return {
@@ -519,8 +517,13 @@ export async function runRevaluation({
   providerOverride = null,
   fetchImpl = globalThis.fetch,
   nowMs = Date.now(),
-  delayMs = 1200
+  delayMs = 1200,
+  concurrency = 4,
+  timeBudgetMs = 0,
+  timeoutMs = 120000
 } = {}) {
+  const runStartedAt = Date.now();
+  const effectiveConcurrency = Math.max(1, Math.min(6, Number(concurrency) || 1));
   const { cards, statusMap, existingValuations } = loadVaultCatalog(repoRoot);
   const validCardIds = new Set(cards.map(c => c.id));
   const ownedCount = cards.filter(c => !isEffectiveMissing(c, statusMap)).length;
@@ -539,10 +542,16 @@ export async function runRevaluation({
   });
 
   const asOfDate = new Date(nowMs).toISOString().slice(0, 10);
-  const provider = providerOverride || createProvider(providerName, { model, fetchImpl, delayMs });
+  const provider = providerOverride || createProvider(providerName, {
+    model,
+    fetchImpl,
+    delayMs: effectiveConcurrency > 1 ? 0 : delayMs,
+    timeoutMs
+  });
 
   const updates = {};
   let failed = 0;
+  let budgetExceeded = false;
   const needsRationaleUpgrade = [];
   const rejectedForRetry = [];
 
@@ -550,43 +559,65 @@ export async function runRevaluation({
   const cardById = new Map(targets.map(c => [c.id, c]));
 
   async function processBatches(batches, tier, requireRationale, allowRetry = true) {
-    for (let i = 0; i < batches.length; i++) {
-      const batch = batches[i];
-      try {
-        const results = await provider.estimateBatch({
-          cards: batch,
-          tier,
-          fxRateUsdToGbp,
-          requireRationale,
-          statusMap
-        });
-        const seenInBatch = new Set();
-        for (const raw of (results || [])) {
-          const card = cardById.get(raw?.id);
-          if (!card) continue;
-          seenInBatch.add(card.id);
-          const check = validateAndSanitizeEstimate(raw, card);
-          if (check.ok) {
-            const entry = { ...check.entry, updatedAt: nowMs };
-            updates[card.id] = entry;
-            const mid = Math.round((entry.low + entry.high) / 2);
-            if (tier === 2 && mid >= 50 && !entry.rationale) {
-              needsRationaleUpgrade.push(card);
+    if (!batches.length || budgetExceeded) return;
+    let nextIdx = 0;
+    const workerCount = Math.min(effectiveConcurrency, batches.length);
+
+    async function worker(workerId) {
+      if (workerId > 0 && effectiveConcurrency > 1 && delayMs > 0) {
+        await sleep(Math.min(250 * workerId, 1000));
+      }
+      while (true) {
+        if (timeBudgetMs > 0 && (Date.now() - runStartedAt) >= timeBudgetMs) {
+          budgetExceeded = true;
+          break;
+        }
+        const i = nextIdx++;
+        if (i >= batches.length) break;
+        const batch = batches[i];
+        const t0 = Date.now();
+        try {
+          const results = await provider.estimateBatch({
+            cards: batch,
+            tier,
+            fxRateUsdToGbp,
+            requireRationale,
+            statusMap
+          });
+          const seenInBatch = new Set();
+          let okCount = 0;
+          for (const raw of (results || [])) {
+            const card = cardById.get(raw?.id);
+            if (!card) continue;
+            seenInBatch.add(card.id);
+            const check = validateAndSanitizeEstimate(raw, card);
+            if (check.ok) {
+              const entry = { ...check.entry, updatedAt: nowMs };
+              updates[card.id] = entry;
+              okCount++;
+              const mid = Math.round((entry.low + entry.high) / 2);
+              if (tier === 2 && mid >= 50 && !entry.rationale) {
+                needsRationaleUpgrade.push(card);
+              }
+            } else if (allowRetry) {
+              rejectedForRetry.push(card);
+            } else {
+              failed++;
             }
-          } else if (allowRetry) {
-            rejectedForRetry.push(card);
-          } else {
-            failed++;
           }
+          for (const c of batch) {
+            if (!seenInBatch.has(c.id)) failed++;
+          }
+          const sec = ((Date.now() - t0) / 1000).toFixed(1);
+          console.log(`[revalue-vault] Tier ${tier} batch ${i + 1}/${batches.length} done (${okCount}/${batch.length} ok) in ${sec}s`);
+        } catch (err) {
+          console.warn(`[revalue-vault] Tier ${tier} batch ${i + 1}/${batches.length} failed: ${err.message}`);
+          failed += batch.length;
         }
-        for (const c of batch) {
-          if (!seenInBatch.has(c.id)) failed++;
-        }
-      } catch (err) {
-        console.warn(`[revalue-vault] Tier ${tier} batch ${i + 1}/${batches.length} failed: ${err.message}`);
-        failed += batch.length;
       }
     }
+
+    await Promise.all(Array.from({ length: workerCount }, (_, w) => worker(w)));
   }
 
   await processBatches(tier1Batches, 1, true, true);
@@ -595,8 +626,11 @@ export async function runRevaluation({
   // Automatic Tier 1 upgrade pass for any Tier 2 card landing at >= £50 Mid without rationale,
   // plus one-shot retry for outlier-rejected cards from either tier
   const followUpCards = [...new Map([...needsRationaleUpgrade, ...rejectedForRetry].map(c => [c.id, c])).values()];
-  if (followUpCards.length > 0) {
+  if (followUpCards.length > 0 && !budgetExceeded) {
     await processBatches(chunkArray(followUpCards, 2), 1, true, false);
+  }
+  if (budgetExceeded) {
+    console.warn(`[revalue-vault] Time budget reached (${Math.round((Date.now() - runStartedAt) / 1000)}s); saving ${Object.keys(updates).length} priced cards so far.`);
   }
 
   const evaluated = Object.keys(updates).length;
@@ -640,12 +674,22 @@ export async function runRevaluation({
 }
 
 function parseCliArgs(argv) {
-  const out = { mode: 'unpriced', provider: 'gemini', model: process.env.GEMINI_MODEL || 'gemini-3.8-flash', maxCards: 0, dryRun: false };
+  const out = {
+    mode: 'unpriced',
+    provider: 'gemini',
+    model: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
+    maxCards: 0,
+    concurrency: Number(process.env.REVALUE_CONCURRENCY) || 4,
+    timeBudgetMins: 0,
+    dryRun: false
+  };
   for (const arg of argv) {
     if (arg.startsWith('--mode=')) out.mode = arg.slice('--mode='.length).trim() || 'unpriced';
     else if (arg.startsWith('--provider=')) out.provider = arg.slice('--provider='.length).trim() || 'gemini';
     else if (arg.startsWith('--model=')) out.model = arg.slice('--model='.length).trim() || out.model;
     else if (arg.startsWith('--max-cards=')) out.maxCards = Math.max(0, parseInt(arg.slice('--max-cards='.length), 10) || 0);
+    else if (arg.startsWith('--concurrency=')) out.concurrency = Math.max(1, Math.min(6, parseInt(arg.slice('--concurrency='.length), 10) || 4));
+    else if (arg.startsWith('--time-budget-mins=')) out.timeBudgetMins = Math.max(0, Number(arg.slice('--time-budget-mins='.length)) || 0);
     else if (arg === '--dry-run') out.dryRun = true;
   }
   return out;
@@ -654,13 +698,15 @@ function parseCliArgs(argv) {
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const opts = parseCliArgs(process.argv.slice(2));
-  console.log(`[revalue-vault] Starting mode=${opts.mode} provider=${opts.provider} model=${opts.model} maxCards=${opts.maxCards || 'all'} dryRun=${opts.dryRun}`);
+  console.log(`[revalue-vault] Starting mode=${opts.mode} provider=${opts.provider} model=${opts.model} maxCards=${opts.maxCards || 'all'} concurrency=${opts.concurrency} timeBudgetMins=${opts.timeBudgetMins || 'none'} dryRun=${opts.dryRun}`);
   runRevaluation({
     repoRoot: process.cwd(),
     mode: opts.mode,
     providerName: opts.provider,
     model: opts.model,
     maxCards: opts.maxCards,
+    concurrency: opts.concurrency,
+    timeBudgetMs: opts.timeBudgetMins > 0 ? Math.round(opts.timeBudgetMins * 60 * 1000) : 0,
     dryRun: opts.dryRun
   }).then(res => {
     console.log(res.summary);
