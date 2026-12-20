@@ -1,0 +1,9 @@
+.git
+.gitattributes
+.gitignore
+docs
+DESIGN.md
+README.md
+CARD_NAMING_GUIDE.csv
+cloudflare.config.ts
+
