@@ -23,9 +23,12 @@
 /assets/photos/*
   Cache-Control: public, max-age=86400, stale-while-revalidate=86400
 
-# Versioned CSS & JS (?v=X.YY bumped on every release)
+# Versioned CSS, JS & lazy checklist reference (?v=X.YY bumped on every release)
 /css/*
   Cache-Control: public, max-age=86400, stale-while-revalidate=86400
 
 /js/*.js
+  Cache-Control: public, max-age=86400, stale-while-revalidate=86400
+
+/js/checklist-ref.json
   Cache-Control: public, max-age=86400, stale-while-revalidate=86400

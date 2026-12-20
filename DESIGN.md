@@ -1,6 +1,6 @@
 # Kandy & Hope's Marvel Card Vault — Code-Level Project Design Document
 
-**Current Version:** `V1.20`  
+**Current Version:** `V1.21`  
 **Audience:** Junior Developers & Maintainers  
 **Hosting:** Cloudflare Workers Static Assets (`marvel.biddyboo.co.uk`, auto-deployed via GitHub Actions) + GitHub Pages mirror (Zero-Build Static SPA)  
 **Cross-Reference Convention:** Every code file (`index.html`, `css/styles.css`, `js/app.js`, `js/data.js`, `js/bios.js`) contains inline **`[DOC §X.Y]`** comment tags that map directly to the sections in this document. Press `Ctrl+Shift+F` in VS Code and search `[DOC §` to jump straight between documentation and code.
@@ -82,15 +82,16 @@ kandy-and-hope-marvel-vault/
 ├── css/
 │   └── styles.css                   # Full design system, dual theme, 3D cards, modals & responsive rules
 ├── js/
-│   ├── data.js                      # Master catalog: DISPLAYS, SETS, ODDS, CHASES, CARDS, CHECKLIST_REF
+│   ├── data.js                      # Slimmed master catalog: DISPLAYS, SETS, ODDS, CHASES, CARDS (inline-hydrated)
+│   ├── checklist-ref.json           # Lazy-loaded official 1–200 checklists & parallel/odds catalog (Add Card / Export)
 │   ├── bios.js                      # Collapsible Moon Girl & Devil Dinosaur character dossiers
 │   ├── app.js                       # Entire client-side application engine (IIFE)
 │   ├── collection-status.json       # Live overlay: Owned/Missing toggles, serial & value overrides
 │   └── custom-cards.json            # Live overlay: Owner-added custom cards + deletedIds tombstones
 └── assets/
-    ├── animations/                  # Animated hero & tab banner GIFs
-    │   └── posters/                 # Static frame-1 JPG posters for Animations: Paused mode
-    ├── photos/                      # Hero photo (kandy-and-hope.gif/.jpg) & BiddyBoo Software logo
+    ├── animations/                  # Looping muted H.264 MP4 tab banner videos
+    │   └── posters/                 # Static frame-1 JPG posters for Animations: Paused mode & lazy tab banners
+    ├── photos/                      # Hero animated WebP (kandy-and-hope.webp) + JPG poster & BiddyBoo Software logo
     ├── stickers/                    # Die-cut transparent PNG comic stickers (Moon Girl & Devil Dino)
     └── cards/
         ├── missing-card-icon.svg    # Default placeholder for unowned checklist slots
@@ -107,7 +108,8 @@ kandy-and-hope-marvel-vault/
 | :--- | :---: | :--- |
 | `index.html` | ~49 KB | Static DOM skeleton: top bar, hero banner, 7 tab buttons, 7 `<section class="tab-panel">` containers, and 6 modal dialogs (`card-modal`, `gh-modal`, `add-card-modal`, `about-modal`, `gif-lightbox-modal`, `export-modal`). Edit when adding tabs, buttons, or form fields. |
 | `css/styles.css` | ~83 KB | All visual styling, organized chronologically by feature/version blocks (`V2`–`V1.17`). Uses CSS custom properties so Light ("Bubble Pop") and Dark ("Dark Vault") modes share a single stylesheet. |
-| `js/data.js` | ~1.18 MB | Pure data file attaching 6 globals onto `window`. Contains 59 displays, 1,142 card objects, 3 set guides, 17 odds rows, 3 chases, and `VAULT_CHECKLIST_REF` (official 1–200 checklists + parallel/odds catalogue). |
+| `js/data.js` | ~485 KB | Compact catalog attaching 5 globals onto `window` (59 displays, 1,142 inline-hydrated cards, 3 set guides, 17 odds rows, 3 chases). |
+| `js/checklist-ref.json` | ~55 KB | Lazy-fetched on demand only when opening **➕ Add Card** or **📊 Export Sheet** (`ensureChecklistRefLoaded()`). Contains official 1–200 checklists and parallel/odds rules. |
 | `js/bios.js` | ~24 KB | Attaches `window.VAULT_CHARACTER_BIOS` (`moon-girl` and `devil-dinosaur`) rendered inside Hope's Rainbow Room. |
 | `js/app.js` | ~172 KB | Application controller: state management, sorting, DOM rendering, GitHub REST API sync, Canvas JPEG processing, Add Card validation, and CSV/TSV export & audit. |
 | `js/collection-status.json` | <5 KB | Small JSON object keyed by `card.id` storing `{ missing, serial, valLow, valHigh, updatedAt }`. Written automatically by the app via GitHub API. |
@@ -304,7 +306,8 @@ All surfaces, text colors, borders, and shadows are defined as CSS custom proper
 
 ### §8.3 Animations & Accessibility (`[DOC §8.3]`)
 * `.gif-cinema-btn` frames use explicit `aspect-ratio` rules (`720/237`, `508/337`, `16/9`, `1/1`) to guarantee **zero Cumulative Layout Shift (CLS)**.
-* `body.anims-paused` displays `.gif-paused-pill` badges and swaps `img.vault-anim-gif` `src` from `data-gif` to `data-poster`.
+* Banner scenes play as muted looping H.264 `<video class="vault-anim-video">` elements lazily hydrated via `data-src`/`data-poster` only when their tab or modal is visible, and pause automatically when hidden or when `body.anims-paused` is active (showing `.gif-paused-pill`).
+* All 6 modals share a focus-trap, focus-restore, background scroll-lock (`body.modal-open`), and topmost-only `Escape` manager (`openModalDialog`/`closeModalDialog`). Tabs implement the ARIA `tablist`/`tab`/`tabpanel` keyboard pattern (`ArrowLeft`/`ArrowRight`/`Home`/`End`), and both CSS and `burstConfetti()` respect `prefers-reduced-motion: reduce`.
 
 ---
 

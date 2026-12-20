@@ -1,10 +1,10 @@
 // ============================================================================
-// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.20)
+// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.21)
 // [DOC §2.1] Wrapped in an IIFE to keep global scope clean (zero dependencies).
 // See DESIGN.md at repository root — match any "[DOC §X.Y]" tag directly.
 // ============================================================================
 (function () {
-  const APP_VERSION = 'V1.20';
+  const APP_VERSION = 'V1.21';
   const ANIM_PREF_KEY = 'kh_vault_anim_paused_v1';
   const THEME_PREF_KEY = 'kh_vault_theme_v1';
   const VALID_TABS = new Set(['hope', 'chrome', 'neon', 'sapphire', 'explorer', 'sets', 'values']);
@@ -24,7 +24,35 @@
   const SETS = window.VAULT_SETS || [];
   const ODDS = window.VAULT_ODDS || [];
   const CHASES = window.VAULT_CHASES || [];
-  const CHECKLIST_REF = window.VAULT_CHECKLIST_REF || { base: {}, baseParallels: {}, insertParallels: {} };
+  let CHECKLIST_REF = window.VAULT_CHECKLIST_REF || { base: {}, baseParallels: {}, insertParallels: {} };
+  let checklistRefLoaded = Boolean(window.VAULT_CHECKLIST_REF && window.VAULT_CHECKLIST_REF.base && Object.keys(window.VAULT_CHECKLIST_REF.base).length);
+  let checklistRefPromise = null;
+  let charListPopulatedWithChecklist = false;
+
+  async function ensureChecklistRefLoaded() {
+    if (checklistRefLoaded) return CHECKLIST_REF;
+    if (!checklistRefPromise) {
+      const ver = encodeURIComponent(APP_VERSION.replace(/^V/i, ''));
+      checklistRefPromise = fetch(`js/checklist-ref.json?v=${ver}`)
+        .then(res => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        })
+        .then(data => {
+          if (data && typeof data === 'object') {
+            CHECKLIST_REF = data;
+            window.VAULT_CHECKLIST_REF = data;
+            checklistRefLoaded = true;
+          }
+          return CHECKLIST_REF;
+        })
+        .catch(() => {
+          checklistRefPromise = null;
+          return CHECKLIST_REF;
+        });
+    }
+    return checklistRefPromise;
+  }
 
   // [DOC §5.2] Browser Storage Keys (localStorage & IndexedDB offline photo cache)
   const GH_STORAGE_KEY = 'kh_vault_gh_config_v1';
@@ -1128,33 +1156,40 @@
         document.getElementById('hero-photo-input').click();
       });
     }
-    const gifTs = state.recentUploads['assets/photos/kandy-and-hope.gif'];
-    const jpgTs = state.recentUploads['assets/photos/kandy-and-hope.jpg'];
-    const gifUrl = `assets/photos/kandy-and-hope.gif${gifTs ? `?v=${gifTs}` : ''}`;
+    const gifTs = state.recentUploads['assets/photos/kandy-and-hope.gif'] || 0;
+    const webpTs = state.recentUploads['assets/photos/kandy-and-hope.webp'] || 0;
+    const jpgTs = state.recentUploads['assets/photos/kandy-and-hope.jpg'] || 0;
     const jpgUrl = `assets/photos/kandy-and-hope.jpg${jpgTs ? `?v=${jpgTs}` : ''}`;
+    const useCustomGif = gifTs > 0 && gifTs >= webpTs;
+    const animUrl = useCustomGif
+      ? `assets/photos/kandy-and-hope.gif?v=${gifTs}`
+      : `assets/photos/kandy-and-hope.webp${webpTs ? `?v=${webpTs}` : ''}`;
+    const staticOverride = jpgTs > 0 && jpgTs > Math.max(gifTs, webpTs);
 
-    img.classList.add('vault-anim-gif');
-    img.dataset.gif = gifUrl;
-    img.dataset.poster = jpgUrl;
     if (jpgTs && img.getAttribute('src') !== jpgUrl) {
       img.src = jpgUrl;
     }
 
-    // Upgrade to animated hero GIF only when animations are enabled (avoids 770 KB fetch when paused)
-    if (!state.animationsPaused) {
-      const probe = new Image();
-      probe.onload = () => {
-        if (!state.stagedHeroPhoto && !state.animationsPaused) {
-          img.src = gifUrl;
-        }
-      };
-      probe.onerror = () => {
-        img.classList.remove('vault-anim-gif');
-        delete img.dataset.gif;
-        delete img.dataset.poster;
-        img.src = jpgUrl;
-      };
-      probe.src = gifUrl;
+    if (!staticOverride) {
+      img.classList.add('vault-anim-gif');
+      img.dataset.gif = animUrl;
+      img.dataset.poster = jpgUrl;
+      // Upgrade to animated hero WebP/GIF only when animations are enabled (avoids fetch when paused)
+      if (!state.animationsPaused) {
+        const probe = new Image();
+        probe.onload = () => {
+          if (!state.stagedHeroPhoto && !state.animationsPaused) {
+            img.src = animUrl;
+          }
+        };
+        probe.onerror = () => {
+          img.classList.remove('vault-anim-gif');
+          delete img.dataset.gif;
+          delete img.dataset.poster;
+          img.src = jpgUrl;
+        };
+        probe.src = animUrl;
+      }
     }
 
     document.getElementById('hero-photo-input').addEventListener('change', (e) => {
@@ -1221,10 +1256,14 @@
             processed.base64,
             'Update hero photo: Kandy & Hope'
           );
-          // Remove any previous hero GIF so the new static photo takes priority
+          // Remove any previous animated hero file so the new static photo takes priority
           await deleteFromGitHubIfExists(
             'assets/photos/kandy-and-hope.gif',
             'Replace hero GIF with static photo'
+          ).catch(() => {});
+          await deleteFromGitHubIfExists(
+            'assets/photos/kandy-and-hope.webp',
+            'Replace hero animated WebP with static photo'
           ).catch(() => {});
           markRecentUpload('assets/photos/kandy-and-hope.jpg');
           state.recentUploads = loadRecentUploads();
@@ -2606,6 +2645,9 @@
         : '';
 
       const tr = document.createElement('tr');
+      tr.tabIndex = 0;
+      tr.setAttribute('role', 'button');
+      tr.setAttribute('aria-label', `Inspect #${rank} ${c.character} (${c.parallel}), Mid ${fmtGBP(mid)}`);
       tr.innerHTML = `
         <td><span class="rank-badge ${rankClass}">#${rank}</span></td>
         <td>
@@ -2632,6 +2674,12 @@
       const thumbImg = tr.querySelector('.val-thumb img');
       attachSmartImage(thumbImg, c, null, true);
       tr.addEventListener('click', () => openCardModal(c, true));
+      tr.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openCardModal(c, true);
+        }
+      });
       return tr;
     }
 
@@ -2674,6 +2722,69 @@
     appendValRows(ROW_CHUNK);
   }
 
+
+  // ==========================================================================
+  // ACCESSIBLE MODAL DIALOG MANAGER (FOCUS TRAP, RESTORE, SCROLL LOCK, ESCAPE)
+  // ==========================================================================
+  const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  const openModalStack = [];
+
+  function isElementVisible(el) {
+    if (!el || el.hidden) return false;
+    return Boolean(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+  }
+
+  function getModalFocusables(modalEl) {
+    if (!modalEl) return [];
+    return Array.from(modalEl.querySelectorAll(FOCUSABLE_SELECTOR)).filter(isElementVisible);
+  }
+
+  function openModalDialog(modalEl, closeFn, initialFocusEl = null) {
+    if (!modalEl) return;
+    const existingIdx = openModalStack.findIndex(entry => entry.el === modalEl);
+    let triggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (existingIdx !== -1) {
+      triggerEl = openModalStack[existingIdx].triggerEl;
+      openModalStack.splice(existingIdx, 1);
+    }
+    openModalStack.push({ el: modalEl, closeFn, triggerEl });
+    modalEl.classList.add('open');
+    document.body.classList.add('modal-open');
+
+    requestAnimationFrame(() => {
+      if (!modalEl.classList.contains('open')) return;
+      const target = (initialFocusEl && isElementVisible(initialFocusEl))
+        ? initialFocusEl
+        : (getModalFocusables(modalEl)[0] || modalEl.querySelector('.modal-box'));
+      if (target && typeof target.focus === 'function') {
+        if (!target.hasAttribute('tabindex') && target.classList.contains('modal-box')) {
+          target.setAttribute('tabindex', '-1');
+        }
+        try { target.focus({ preventScroll: true }); } catch (_) { target.focus(); }
+      }
+    });
+  }
+
+  function closeModalDialog(modalEl) {
+    if (!modalEl) return;
+    modalEl.classList.remove('open');
+    const idx = openModalStack.findIndex(entry => entry.el === modalEl);
+    let restoreEl = null;
+    if (idx !== -1) {
+      restoreEl = openModalStack[idx].triggerEl;
+      openModalStack.splice(idx, 1);
+    }
+    document.body.classList.toggle('modal-open', openModalStack.length > 0);
+    if (openModalStack.length > 0) {
+      const top = openModalStack[openModalStack.length - 1];
+      const nextFocus = getModalFocusables(top.el)[0];
+      if (nextFocus) {
+        try { nextFocus.focus({ preventScroll: true }); } catch (_) { nextFocus.focus(); }
+      }
+    } else if (restoreEl && document.contains(restoreEl) && isElementVisible(restoreEl)) {
+      try { restoreEl.focus({ preventScroll: true }); } catch (_) { restoreEl.focus(); }
+    }
+  }
 
   // ==========================================================================
   // CARD INSPECTOR MODAL + STATUS TOGGLE + STAGED PHOTO STUDIO
@@ -2851,7 +2962,7 @@
     const customActions = document.getElementById('custom-card-actions');
     if (customActions) customActions.hidden = !Boolean(card.isCustom);
     updateModalPermissionsUI();
-    modal.classList.add('open');
+    openModalDialog(modal, closeCardModal, document.getElementById('modal-close-btn'));
   }
 
   function closeCardModal() {
@@ -2860,7 +2971,7 @@
     cardModalStageTimer = null;
     clearStagedCardPhoto(false);
     currentModalCard = null;
-    document.getElementById('card-modal').classList.remove('open');
+    closeModalDialog(document.getElementById('card-modal'));
   }
 
   function applyPendingCardStatus(card) {
@@ -3230,6 +3341,11 @@
       oriEl.value = 'portrait';
     }
 
+    refreshAddChecklistDatalists(setName, displayId);
+    updateAddCardPreview();
+  }
+
+  function refreshAddChecklistDatalists(setName, displayId) {
     // 3. Populate ONLY official parallel suggestions valid for the chosen set & sub-section
     const parList = document.getElementById('vault-parallels-list');
     const officialPars = getOfficialParallelsForForm(setName, displayId);
@@ -3240,16 +3356,15 @@
 
     // 4. Populate character autocomplete datalist from official 1-200 checklists + inserts
     const charList = document.getElementById('vault-characters-list');
-    if (!charList.hasChildNodes()) {
+    if (!charList.hasChildNodes() || (checklistRefLoaded && !charListPopulatedWithChecklist)) {
       const charSet = new Set();
       Object.values(CHECKLIST_REF.base || {}).forEach(mp => {
         Object.values(mp || {}).forEach(ch => charSet.add(ch));
       });
       BASE_CARDS.forEach(c => { if (c.character) charSet.add(c.character); });
       charList.innerHTML = [...charSet].sort().map(ch => `<option value="${escSvg(ch)}"></option>`).join('');
+      if (checklistRefLoaded) charListPopulatedWithChecklist = true;
     }
-
-    updateAddCardPreview();
   }
 
   function buildCardObjectFromAddForm() {
@@ -3457,7 +3572,20 @@
     document.getElementById('add-set').value = defaultSet;
     populateAddSubsections(defaultSet, targetDisplayId);
 
-    document.getElementById('add-card-modal').classList.add('open');
+    const addModal = document.getElementById('add-card-modal');
+    openModalDialog(addModal, closeAddCardModal, document.getElementById('add-card-num'));
+
+    if (!checklistRefLoaded) {
+      const openSession = addModalSession;
+      ensureChecklistRefLoaded().then(() => {
+        if (addModalSession === openSession && addModal.classList.contains('open')) {
+          const curSet = document.getElementById('add-set').value;
+          const curDisp = Number(document.getElementById('add-subsection').value);
+          refreshAddChecklistDatalists(curSet, curDisp);
+          validateAddCardForm(false);
+        }
+      });
+    }
   }
 
   function closeAddCardModal() {
@@ -3465,11 +3593,12 @@
     clearTimeout(addModalCloseTimer);
     addModalCloseTimer = null;
     clearStagedAddPhoto();
-    document.getElementById('add-card-modal').classList.remove('open');
+    closeModalDialog(document.getElementById('add-card-modal'));
   }
 
   // [DOC §7.5 & §4.6] Commit Added Custom Card (Appends to custom-cards.json without touching data.js)
   async function commitNewCard(saveToGitHub = false, keepOpen = false) {
+    if (!checklistRefLoaded) await ensureChecklistRefLoaded();
     const numVal = (document.getElementById('add-card-num').value || '').trim();
     const charVal = (document.getElementById('add-character').value || '').trim();
     const st = document.getElementById('add-card-status');
@@ -3653,22 +3782,22 @@
     const st = document.getElementById('gh-test-status');
     st.textContent = hintMsg;
     st.className = 'upload-status';
-    document.getElementById('gh-modal').classList.add('open');
+    openModalDialog(document.getElementById('gh-modal'), closeGHModal, document.getElementById('gh-token'));
   }
 
   function closeGHModal() {
-    document.getElementById('gh-modal').classList.remove('open');
+    closeModalDialog(document.getElementById('gh-modal'));
   }
 
   function openAboutModal() {
     const verEl = document.getElementById('about-version-num');
     if (verEl) verEl.textContent = APP_VERSION;
-    document.getElementById('about-modal').classList.add('open');
+    openModalDialog(document.getElementById('about-modal'), closeAboutModal, document.getElementById('about-close-btn'));
     syncAnimationsState();
   }
 
   function closeAboutModal() {
-    document.getElementById('about-modal').classList.remove('open');
+    closeModalDialog(document.getElementById('about-modal'));
     syncAnimationsState();
   }
 
@@ -3689,24 +3818,82 @@
         img.setAttribute('src', target);
       }
     });
+    document.querySelectorAll('video.vault-anim-video').forEach(vid => {
+      const panel = vid.closest('.tab-panel');
+      const modal = vid.closest('.modal-backdrop');
+      const isVisible = (!panel || panel.classList.contains('active')) && (!modal || modal.classList.contains('open'));
+      if (isVisible && !vid.getAttribute('poster') && vid.dataset.poster) {
+        vid.setAttribute('poster', vid.dataset.poster);
+      }
+      if (!paused && isVisible) {
+        const targetSrc = vid.dataset.src;
+        if (targetSrc && vid.getAttribute('src') !== targetSrc) {
+          vid.setAttribute('src', targetSrc);
+          vid.load();
+        }
+        vid.muted = true;
+        const playPromise = vid.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {});
+        }
+      } else if (!vid.paused) {
+        vid.pause();
+      }
+    });
   }
 
-  function openGifLightbox(gifSrc, title, caption) {
-    if (!gifSrc) return;
+  function openGifLightbox(mediaSrc, title, caption) {
+    if (!mediaSrc) return;
     const modal = document.getElementById('gif-lightbox-modal');
     const img = document.getElementById('gif-lightbox-img');
+    const vid = document.getElementById('gif-lightbox-video');
     document.getElementById('gif-lightbox-title').textContent = title || 'Vault Animation';
     document.getElementById('gif-lightbox-caption').textContent = caption || '';
-    img.src = gifSrc;
-    img.alt = title || 'Vault animation';
-    modal.classList.add('open');
+    const isVideo = /\.mp4($|\?)/i.test(mediaSrc);
+    if (isVideo && vid) {
+      if (img) {
+        img.hidden = true;
+        img.removeAttribute('src');
+      }
+      vid.hidden = false;
+      vid.setAttribute('aria-label', title || 'Vault animation');
+      vid.src = mediaSrc;
+      vid.load();
+      const playPromise = vid.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {});
+      }
+    } else {
+      if (vid) {
+        vid.pause();
+        vid.hidden = true;
+        vid.removeAttribute('src');
+        vid.load();
+      }
+      if (img) {
+        img.hidden = false;
+        img.src = mediaSrc;
+        img.alt = title || 'Vault animation';
+      }
+    }
+    openModalDialog(modal, closeGifLightbox, document.getElementById('gif-lightbox-close-btn'));
   }
 
   function closeGifLightbox() {
     const modal = document.getElementById('gif-lightbox-modal');
-    if (modal) modal.classList.remove('open');
+    closeModalDialog(modal);
+    const vid = document.getElementById('gif-lightbox-video');
+    if (vid) {
+      vid.pause();
+      vid.hidden = true;
+      vid.removeAttribute('src');
+      vid.load();
+    }
     const img = document.getElementById('gif-lightbox-img');
-    if (img) img.removeAttribute('src');
+    if (img) {
+      img.hidden = true;
+      img.removeAttribute('src');
+    }
   }
 
   // ==========================================================================
@@ -3852,13 +4039,24 @@
     }
     const st = document.getElementById('export-status-msg');
     if (st) { st.textContent = ''; st.className = 'upload-status'; }
-    updateExportPreview();
-    document.getElementById('export-modal').classList.add('open');
+    const exportModal = document.getElementById('export-modal');
+    openModalDialog(exportModal, closeExportModal, document.getElementById('export-scope'));
+    if (!checklistRefLoaded) {
+      const preview = document.getElementById('export-audit-preview');
+      if (preview) {
+        preview.className = 'export-audit-preview';
+        preview.textContent = '⏳ Loading official checklist reference for automated audit...';
+      }
+      ensureChecklistRefLoaded().then(() => {
+        if (exportModal.classList.contains('open')) updateExportPreview();
+      });
+    } else {
+      updateExportPreview();
+    }
   }
 
   function closeExportModal() {
-    const modal = document.getElementById('export-modal');
-    if (modal) modal.classList.remove('open');
+    closeModalDialog(document.getElementById('export-modal'));
   }
 
   function csvEscapeCell(val) {
@@ -3869,6 +4067,7 @@
   }
 
   async function downloadVaultCsv() {
+    if (!checklistRefLoaded) await ensureChecklistRefLoaded();
     const { headers, rows, total, scope } = buildExportTableData();
     const st = document.getElementById('export-status-msg');
     if (!total) {
@@ -3917,6 +4116,7 @@
   }
 
   async function copyVaultTsvForSheets() {
+    if (!checklistRefLoaded) await ensureChecklistRefLoaded();
     const { headers, rows, total } = buildExportTableData();
     const st = document.getElementById('export-status-msg');
     if (!total) {
@@ -3987,7 +4187,12 @@
   function renderActiveTab() {
     renderHeroStats();
     updateGHButtonState();
-    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === state.activeTab));
+    document.querySelectorAll('.tab-btn').forEach(b => {
+      const isActive = b.dataset.tab === state.activeTab;
+      b.classList.toggle('active', isActive);
+      b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      b.tabIndex = isActive ? 0 : -1;
+    });
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === `panel-${state.activeTab}`));
 
     // Clear heavy inactive tab DOM containers so nodes never accumulate across tab switches
@@ -4029,7 +4234,6 @@
     } else if (state.activeTab === 'explorer') {
       renderExplorer();
     } else if (state.activeTab === 'sets') {
-      initOddsBannerArt();
       renderSetsTab();
     } else if (state.activeTab === 'values') {
       renderValuesTab();
@@ -4037,10 +4241,18 @@
     syncAnimationsState();
   }
 
-  // Confetti Celebration
+  // Confetti Celebration (respects Animations: Paused and prefers-reduced-motion; prevents overlapping rAF loops)
+  let confettiRafId = 0;
   function burstConfetti() {
+    const reducedMotion = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    if (state.animationsPaused || reducedMotion) return;
     const canvas = document.getElementById('confetti-canvas');
+    if (!canvas) return;
     const ctx = canvas.getContext('2d');
+    if (confettiRafId) {
+      cancelAnimationFrame(confettiRafId);
+      confettiRafId = 0;
+    }
     canvas.width = window.innerWidth;
     canvas.height = window.innerHeight;
     const colors = ['#ec4899', '#facc15', '#06b6d4', '#8b5cf6', '#22c55e', '#f97316'];
@@ -4072,40 +4284,15 @@
         ctx.restore();
       });
       frame++;
-      if (frame < 130) requestAnimationFrame(tick);
-      else ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (frame < 130) confettiRafId = requestAnimationFrame(tick);
+      else {
+        confettiRafId = 0;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
     }
     tick();
   }
 
-
-  // Boot & Event Wiring
-  // Lazy-resolve Sets/Odds banner animated GIF only when Tab 5 is opened (avoids 5.5 MB download on initial boot)
-  let oddsBannerInitialized = false;
-  function initOddsBannerArt() {
-    if (oddsBannerInitialized) return;
-    const img = document.getElementById('sets-odds-banner-img');
-    const btn = document.getElementById('sets-odds-banner-btn');
-    if (!img) return;
-    oddsBannerInitialized = true;
-    const posterUrl = img.dataset.poster || 'assets/animations/posters/kandy-hope-odds-confused.jpg';
-    const gifUrl = img.dataset.gif || 'assets/animations/kandy-hope-odds-confused.gif';
-    if (btn && !btn.dataset.gifSrc) btn.dataset.gifSrc = gifUrl;
-    if (state.animationsPaused) {
-      img.src = posterUrl;
-      return;
-    }
-    const probe = new Image();
-    probe.onload = () => {
-      if (!state.animationsPaused && state.activeTab === 'sets') {
-        img.src = gifUrl;
-      }
-    };
-    probe.onerror = () => {
-      img.src = posterUrl;
-    };
-    probe.src = gifUrl;
-  }
 
   // [DOC §5.3 & §6.1] Application Bootstrap & DOM Event Wiring
   document.addEventListener('DOMContentLoaded', () => {
@@ -4222,10 +4409,35 @@
       if (e.target.id === 'about-modal') closeAboutModal();
     });
 
-    // Tabs (with URL hash persistence)
-    document.querySelectorAll('.tab-btn').forEach(btn => {
-      btn.addEventListener('click', () => setActiveTab(btn.dataset.tab, true));
+    // Tabs (with URL hash persistence & ARIA tablist Left/Right/Home/End keyboard navigation)
+    const navTabsEl = document.querySelector('.nav-tabs');
+    const tabButtons = Array.from(document.querySelectorAll('.tab-btn'));
+    tabButtons.forEach(btn => {
+      btn.addEventListener('click', () => {
+        setActiveTab(btn.dataset.tab, true);
+        if (navTabsEl && navTabsEl.scrollWidth > navTabsEl.clientWidth) {
+          btn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+        }
+      });
     });
+    if (navTabsEl && tabButtons.length) {
+      navTabsEl.addEventListener('keydown', (e) => {
+        const currentIdx = tabButtons.indexOf(document.activeElement);
+        if (currentIdx === -1) return;
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % tabButtons.length;
+        else if (e.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + tabButtons.length) % tabButtons.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = tabButtons.length - 1;
+        if (nextIdx !== -1) {
+          e.preventDefault();
+          const nextBtn = tabButtons[nextIdx];
+          setActiveTab(nextBtn.dataset.tab, true);
+          nextBtn.focus();
+          nextBtn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+        }
+      });
+    }
     window.addEventListener('hashchange', () => {
       const tabFromHash = loadInitialActiveTab();
       if (tabFromHash !== state.activeTab) {
@@ -4308,8 +4520,13 @@
 
     // Sparkle button
     document.getElementById('sparkle-btn').addEventListener('click', () => {
-      burstConfetti();
-      showToast('✨ Boom! Hope & Kandy Rainbow Sparkle Mode!');
+      const reducedMotion = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      if (state.animationsPaused || reducedMotion) {
+        showToast('✨ Rainbow Sparkle Mode! (Turn Animations On to see confetti)');
+      } else {
+        burstConfetti();
+        showToast('✨ Boom! Hope & Kandy Rainbow Sparkle Mode!');
+      }
     });
 
     // Folder batch loader
@@ -4561,11 +4778,35 @@
       }
     });
 
-    // Card Modal close & copy
+    // Card Modal close & unified topmost-modal Escape / Tab focus trap
     document.getElementById('modal-close-btn').addEventListener('click', closeCardModal);
     document.getElementById('card-modal').addEventListener('click', (e) => { if (e.target.id === 'card-modal') closeCardModal(); });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { closeCardModal(); closeGHModal(); closeAboutModal(); closeAddCardModal(); closeGifLightbox(); closeExportModal(); }
+      if (openModalStack.length === 0) return;
+      const top = openModalStack[openModalStack.length - 1];
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (top && typeof top.closeFn === 'function') top.closeFn();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = getModalFocusables(top.el);
+        if (!focusables.length) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !top.el.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !top.el.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
     });
 
     document.getElementById('modal-copy-btn').addEventListener('click', () => {
