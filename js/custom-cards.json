@@ -2222,6 +2222,42 @@
       "missing": false,
       "isCustom": true,
       "updatedAt": 1795687139684
+    },
+    {
+      "id": "custom-5-12mou-0hs5",
+      "display": 5,
+      "row": 98,
+      "col": 1,
+      "slot": "19",
+      "owner": "Kandy",
+      "set": "2026 Topps Neon Marvel",
+      "cardNum": "#19",
+      "character": "Daredevil",
+      "artist": null,
+      "subset": "Neon Parallel",
+      "parallel": "Black Sparkle Foil",
+      "serial": "08/10",
+      "printRun": 10,
+      "format": "Hobby Exclusive",
+      "odds": "1:625 Hobby",
+      "valLow": 0,
+      "valHigh": 0,
+      "grade": null,
+      "tags": [
+        "Neon",
+        "Ultra Rare",
+        "/10 Hit"
+      ],
+      "theme": "neon-cyan",
+      "pattern": "smooth",
+      "orientation": "portrait",
+      "folder": "display-5-neon-marvel",
+      "baseFilename": "custom_d5_19_daredevil_black-sparkle-foil_08-10_12mou",
+      "recommendedPath": "assets/cards/display-5-neon-marvel/custom_d5_19_daredevil_black-sparkle-foil_08-10_12mou.jpg",
+      "placeholderSvg": null,
+      "missing": false,
+      "isCustom": true,
+      "updatedAt": 1797782147166
     }
   ],
   "deletedIds": [
