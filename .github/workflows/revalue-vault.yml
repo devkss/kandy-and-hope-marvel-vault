@@ -7,13 +7,20 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Valuation scope (unpriced = £0 cards only, full = all owned non-manual cards, stale = unpriced + >90d old)'
+        description: 'Valuation scope (unpriced = £0 cards, high-value = £50+ Mid cards, full = all owned non-manual, stale = unpriced + >90d, single = card_id)'
         type: choice
         default: unpriced
         options:
           - unpriced
+          - high-value
           - full
           - stale
+          - single
+      card_id:
+        description: 'Optional single card ID for targeted re-audit (used with mode=single)'
+        type: string
+        required: false
+        default: ''
       max_cards:
         description: 'Optional cap on cards to evaluate (leave blank for all matching cards)'
         type: string
@@ -47,13 +54,21 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           INPUT_MODE: ${{ github.event_name == 'schedule' && 'full' || inputs.mode || 'unpriced' }}
+          INPUT_CARD_ID: ${{ inputs.card_id || '' }}
           INPUT_MAX_CARDS: ${{ inputs.max_cards || '' }}
         run: |
           ARGS=("--mode=${INPUT_MODE}" "--concurrency=4" "--time-budget-mins=25")
+          if [ -n "${INPUT_CARD_ID}" ]; then
+            ARGS+=("--card-id=${INPUT_CARD_ID}")
+          fi
           if [ -n "${INPUT_MAX_CARDS}" ]; then
             ARGS+=("--max-cards=${INPUT_MAX_CARDS}")
           fi
-          echo "effective_mode=${INPUT_MODE}" >> "$GITHUB_OUTPUT"
+          LABEL="${INPUT_MODE}"
+          if [ -n "${INPUT_CARD_ID}" ]; then
+            LABEL="single: ${INPUT_CARD_ID}"
+          fi
+          echo "effective_mode=${LABEL}" >> "$GITHUB_OUTPUT"
           node scripts/revalue-vault.mjs "${ARGS[@]}"
 
       - name: Commit and push updated js/valuations.json

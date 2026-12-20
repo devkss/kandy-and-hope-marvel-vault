@@ -485,3 +485,104 @@ test('runRevaluation runs batches with bounded concurrency and stops cleanly whe
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('selectTargetCards supports high-value (£50+ Mid) and single (cardId) targeted modes', () => {
+  const now = Date.UTC(2026, 11, 20);
+  const cards = [
+    { id: 'base-hi', missing: false, valLow: 80, valHigh: 120 },
+    { id: 'base-lo', missing: false, valLow: 10, valHigh: 20 },
+    { id: 'agent-hi', missing: false, valLow: 0, valHigh: 0 },
+    { id: 'agent-dropped-lo', missing: false, valLow: 70, valHigh: 90 },
+    { id: 'manual-hi', missing: false, valLow: 200, valHigh: 300 },
+    { id: 'missing-hi', missing: true, valLow: 100, valHigh: 150 }
+  ];
+  const statusMap = {
+    'manual-hi': { missing: false, valManual: true, valLow: 250, valHigh: 300 }
+  };
+  const existingValuations = {
+    version: 1,
+    cards: {
+      'agent-hi': { low: 50, high: 60, basis: 'tier-comp', updatedAt: now },
+      'agent-dropped-lo': { low: 20, high: 30, basis: 'verified-comp', updatedAt: now }
+    }
+  };
+
+  const hvIds = selectTargetCards(cards, statusMap, existingValuations, 'high-value', now).map(c => c.id);
+  assert.deepEqual(hvIds, ['base-hi', 'agent-hi'], 'high-value selects owned non-manual >= £50 Mid using overlay precedence');
+
+  const singleIds = selectTargetCards(cards, statusMap, existingValuations, 'single', now, { cardId: 'manual-hi' }).map(c => c.id);
+  assert.deepEqual(singleIds, ['manual-hi'], 'single mode selects the requested owned card even when valManual is locked');
+
+  const singleMissing = selectTargetCards(cards, statusMap, existingValuations, 'single', now, { cardId: 'missing-hi' });
+  assert.deepEqual(singleMissing, [], 'single mode does not target missing cards');
+});
+
+test('runRevaluation runs high-value and single modes as Tier 1 with requireRationale=true and preserves other cards', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mv-hv-'));
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'js'), { recursive: true });
+    const cards = [
+      { id: 'c-hi-base', display: 101, owner: 'Kandy', set: '2026 Topps Chrome Marvel', subset: 'Base', cardNum: '#13', character: 'Thing', parallel: 'Base', serial: 'Unnumbered', printRun: null, missing: false, valLow: 55, valHigh: 75, tags: [] },
+      { id: 'c-lo-base', display: 101, owner: 'Kandy', set: '2026 Topps Chrome Marvel', subset: 'Base', cardNum: '#2', character: 'Torch', parallel: 'Base', serial: 'Unnumbered', printRun: null, missing: false, valLow: 8, valHigh: 12, tags: [] }
+    ];
+    fs.writeFileSync(path.join(tmpDir, 'js', 'data.js'), `window.VAULT_CARDS = ${JSON.stringify(cards)};`, 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'js', 'custom-cards.json'), JSON.stringify({ cards: [], deletedIds: [] }), 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'js', 'collection-status.json'), JSON.stringify({}), 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'js', 'valuations.json'), JSON.stringify({
+      version: 1,
+      cards: {
+        'c-lo-base': { low: 7, high: 11, basis: 'verified-comp', note: 'Keep intact', updatedAt: 1000 }
+      }
+    }), 'utf8');
+
+    const seenCalls = [];
+    const mockProvider = {
+      async estimateBatch({ cards: batch, tier, requireRationale }) {
+        seenCalls.push({ ids: batch.map(c => c.id), tier, requireRationale });
+        return batch.map(c => ({
+          id: c.id,
+          low: 60,
+          high: 85,
+          basis: 'verified-comp',
+          note: 'Fresh Tier 1 comp',
+          rationale: 'Fresh sold comp rationale confirming £60-£85 range.',
+          comps: ['2026 Chrome Thing: $90 USD — eBay']
+        }));
+      }
+    };
+
+    const resHv = await runRevaluation({
+      repoRoot: tmpDir,
+      mode: 'high-value',
+      dryRun: false,
+      delayMs: 0,
+      providerOverride: mockProvider,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ rates: { GBP: 0.785 } }) }),
+      nowMs: Date.UTC(2026, 11, 20)
+    });
+    assert.equal(seenCalls.length, 1);
+    assert.equal(seenCalls[0].tier, 1, 'high-value must run even non-numbered £50+ cards as Tier 1');
+    assert.equal(seenCalls[0].requireRationale, true);
+    assert.equal(resHv.valuations.cards['c-hi-base'].low, 60);
+    assert.equal(resHv.valuations.cards['c-lo-base'].low, 7, 'Existing low-value card must be preserved');
+
+    seenCalls.length = 0;
+    const resSingle = await runRevaluation({
+      repoRoot: tmpDir,
+      mode: 'single',
+      cardId: 'c-hi-base',
+      dryRun: false,
+      delayMs: 0,
+      providerOverride: mockProvider,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ rates: { GBP: 0.785 } }) }),
+      nowMs: Date.UTC(2026, 11, 20)
+    });
+    assert.equal(seenCalls.length, 1);
+    assert.deepEqual(seenCalls[0].ids, ['c-hi-base']);
+    assert.equal(seenCalls[0].tier, 1);
+    assert.equal(seenCalls[0].requireRationale, true);
+    assert.equal(resSingle.evaluated, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

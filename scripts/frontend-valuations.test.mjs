@@ -468,3 +468,98 @@ test('pollValuationWorkflowRun stops polling and re-enables buttons on HTTP 403/
   assert.equal(ctx.getEl('val-run-full-btn').disabled, false);
   assert.match(ctx.getEl('val-agent-status').innerHTML, /403|Actions/i);
 });
+
+test('dispatchValuationWorkflow supports high-value and single card_id modes and refreshes open #val-info-modal on completion', async () => {
+  const scheduled = [];
+  const sentBodies = [];
+  const ctx = loadAppContext({
+    setTimeoutImpl: (fn) => { scheduled.push(fn); return scheduled.length; },
+    fetchImpl: async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/dispatches')) {
+        sentBodies.push(JSON.parse(opts.body));
+        return { ok: true, status: 204 };
+      }
+      if (u.includes('/runs?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            workflow_runs: [{
+              status: 'completed',
+              conclusion: 'success',
+              created_at: new Date().toISOString(),
+              html_url: 'https://github.com/devkss/kandy-and-hope-marvel-vault/actions/runs/999'
+            }]
+          })
+        };
+      }
+      if (u.includes('valuations.json')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            version: 1,
+            asOfDate: '2026-12-20',
+            fxRateUsdToGbp: 0.7815,
+            stats: { verifiedComps: 1, tierComps: 0 },
+            cards: {
+              'd4-r5c4': {
+                low: 410,
+                high: 590,
+                basis: 'verified-comp',
+                note: 'Fresh Wolverine /50 comp',
+                sourceTitle: 'Google Search Grounding',
+                rationale: 'Updated live sold comp rationale for Wolverine 40/50.',
+                comps: ['2026 Chrome Wolverine /50 Gold Speckle: $640 USD — eBay'],
+                updatedAt: Date.UTC(2026, 11, 20)
+              }
+            }
+          })
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }
+  });
+  ctx.fireDomReady();
+  ctx.state.gh = { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'github_pat_fake', hasWrite: true };
+
+  // 1. high-value batch dispatch
+  await ctx.dispatchValuationWorkflow('high-value');
+  assert.deepEqual(sentBodies[0], { ref: 'main', inputs: { mode: 'high-value' } });
+  assert.equal(ctx.getEl('val-run-highval-btn').disabled, true);
+  assert.equal(ctx.getEl('val-info-reaudit-btn').disabled, true);
+  await scheduled.pop()();
+  assert.equal(ctx.getEl('val-run-highval-btn').disabled, false);
+
+  // 2. single-card dispatch while #val-info-modal is open for that card
+  ctx.state.valuations = { version: 1, cards: {} };
+  const wolvCard = {
+    id: 'd4-r5c4',
+    display: 4,
+    owner: 'Kandy',
+    set: '2026 Topps Chrome Marvel',
+    cardNum: '#FF-49',
+    character: 'Wolverine',
+    subset: 'Fanfare',
+    parallel: 'Gold Speckle Refractor',
+    serial: '40/50',
+    printRun: 50,
+    odds: '1:591 Hobby',
+    valLow: 380,
+    valHigh: 560,
+    tags: [],
+    missing: false
+  };
+  ctx.openValInfoModal(wolvCard);
+  assert.doesNotMatch(ctx.getEl('val-info-rationale').textContent, /Updated live sold comp rationale/);
+
+  await ctx.dispatchValuationWorkflow('single', { cardId: wolvCard.id, cardLabel: 'Wolverine (40/50)' });
+  assert.deepEqual(sentBodies[1], { ref: 'main', inputs: { mode: 'single', card_id: 'd4-r5c4' } });
+  assert.equal(ctx.getEl('val-info-reaudit-status').hidden, false);
+
+  await scheduled.pop()();
+  assert.match(ctx.getEl('val-info-rationale').textContent, /Updated live sold comp rationale/, 'Open #val-info-modal must refresh in-place when single-card audit completes');
+  assert.match(ctx.getEl('val-info-prices').innerHTML, /£410/);
+  assert.equal(ctx.getEl('val-info-reaudit-btn').disabled, false);
+});

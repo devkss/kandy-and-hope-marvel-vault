@@ -1,5 +1,5 @@
 <!-- ==========================================================================
-     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.22)
+     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.23)
      [DOC §3.2] See DESIGN.md at repository root for full code-level architecture.
      Search "[DOC §" across index.html, css/styles.css, js/app.js & js/data.js.
      ========================================================================== -->
@@ -13,11 +13,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&family=JetBrains+Mono:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/styles.css?v=1.22" />
+  <link rel="stylesheet" href="css/styles.css?v=1.23" />
   <!-- [DOC §3.2 & §9.2] Deferred Script Load Order: data.js -> bios.js -> app.js (bump ?v= on release) -->
-  <script defer src="js/data.js?v=1.22"></script>
-  <script defer src="js/bios.js?v=1.22"></script>
-  <script defer src="js/app.js?v=1.22"></script>
+  <script defer src="js/data.js?v=1.23"></script>
+  <script defer src="js/bios.js?v=1.23"></script>
+  <script defer src="js/app.js?v=1.23"></script>
 </head>
 <body>
   <script>try{if(localStorage.getItem('kh_vault_theme_v1')==='dark')document.body.classList.add('dark-vault');}catch(_){}</script>
@@ -37,7 +37,7 @@
       <div class="brand-pill">
         <span class="brand-dot"></span>
         <span>Kandy &amp; Hope's Marvel Card Vault · 2026 Edition</span>
-        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.22</button>
+        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.23</button>
       </div>
       <div class="top-actions">
         <span id="photo-progress-badge" class="pill">0 / 180 Real Photos Loaded</span>
@@ -457,6 +457,7 @@
               </div>
               <div class="val-agent-actions">
                 <button type="button" id="val-run-unpriced-btn" class="btn btn-primary" style="padding:8px 14px;font-size:0.8rem;">⚡ Price Unpriced Cards</button>
+                <button type="button" id="val-run-highval-btn" class="btn btn-soft" style="padding:8px 14px;font-size:0.8rem;">💎 Re-Audit £50+ Cards</button>
                 <button type="button" id="val-run-full-btn" class="btn btn-soft" style="padding:8px 14px;font-size:0.8rem;">🔄 Full Market Re-Audit</button>
                 <a id="val-actions-fallback-link" href="https://github.com/devkss/kandy-and-hope-marvel-vault/actions/workflows/revalue-vault.yml" target="_blank" rel="noopener noreferrer" class="btn btn-soft" style="padding:8px 12px;font-size:0.78rem;">↗ Actions Log</a>
               </div>
@@ -847,7 +848,7 @@
       </div>
 
       <div class="about-version-row">
-        <span class="about-version-badge">Version <strong id="about-version-num">V1.22</strong></span>
+        <span class="about-version-badge">Version <strong id="about-version-num">V1.23</strong></span>
         <span class="about-meta-dot">•</span>
         <span class="about-edition-text">2026 Chrome &amp; Neon Marvel Edition</span>
       </div>
@@ -950,7 +951,11 @@
         <ul id="val-info-comps" class="val-info-comps" hidden></ul>
       </div>
       <div class="val-info-footer">
-        <button type="button" id="val-info-copy-btn" class="btn btn-primary">📋 Copy Summary for eBay / Buyer</button>
+        <div class="val-info-actions-row">
+          <button type="button" id="val-info-copy-btn" class="btn btn-primary">📋 Copy Summary for eBay / Buyer</button>
+          <button type="button" id="val-info-reaudit-btn" class="btn btn-soft gh-only" title="Run a live Gemini Search re-audit (~40s) for this card">🔄 Re-Audit This Card</button>
+        </div>
+        <div id="val-info-reaudit-status" class="upload-status val-agent-status" aria-live="polite" hidden></div>
         <div id="val-info-links" class="comp-links-row"></div>
       </div>
     </div>

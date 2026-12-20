@@ -85,9 +85,21 @@ function getEffectiveSerial(card, statusMap) {
   return card.serial || (card.printRun ? `/${card.printRun}` : 'Unnumbered');
 }
 
-export function selectTargetCards(cards, statusMap = {}, existingValuations = null, mode = 'unpriced', nowMs = Date.now()) {
+export function selectTargetCards(cards, statusMap = {}, existingValuations = null, mode = 'unpriced', nowMs = Date.now(), options = {}) {
   const existingCards = existingValuations?.cards || {};
+  const cardId = String(options?.cardId || '').trim();
   const targets = [];
+
+  if (mode === 'single' || cardId) {
+    if (!cardId) return targets;
+    for (const card of cards) {
+      if (!card || card.id !== cardId) continue;
+      if (isEffectiveMissing(card, statusMap)) continue;
+      targets.push(card);
+      break;
+    }
+    return targets;
+  }
 
   for (const card of cards) {
     if (!card || !card.id) continue;
@@ -100,6 +112,11 @@ export function selectTargetCards(cards, statusMap = {}, existingValuations = nu
 
     if (mode === 'full') {
       targets.push(card);
+    } else if (mode === 'high-value') {
+      const curLow = hasAutoVal ? Number(existingAuto.low || 0) : (Number(card.valLow) || 0);
+      const curHigh = hasAutoVal ? Number(existingAuto.high || 0) : (Number(card.valHigh) || 0);
+      const curMid = Math.round((curLow + curHigh) / 2);
+      if (curMid >= 50) targets.push(card);
     } else if (mode === 'stale') {
       const isUnpriced = !hasAutoVal && !hasCatalogVal;
       const isStale = hasAutoVal && (!existingAuto.updatedAt || (nowMs - existingAuto.updatedAt) > STALE_DAYS_MS);
@@ -127,12 +144,12 @@ function chunkArray(arr, size) {
   return out;
 }
 
-export function partitionAndBatchCards(cards) {
+export function partitionAndBatchCards(cards, { forceTier1 = false } = {}) {
   const t1Groups = new Map();
   const t2Groups = new Map();
 
   for (const card of cards) {
-    if (isTier1Card(card)) {
+    if (forceTier1 || isTier1Card(card)) {
       const key = `${card.set || ''}|||${card.character || ''}`;
       if (!t1Groups.has(key)) t1Groups.set(key, []);
       t1Groups.get(key).push(card);
@@ -510,6 +527,7 @@ export function mergeValuations(existing, updates, validCardIds, meta) {
 export async function runRevaluation({
   repoRoot = process.cwd(),
   mode = 'unpriced',
+  cardId = '',
   providerName = 'gemini',
   model = process.env.GEMINI_MODEL || 'gemini-3.8-flash',
   maxCards = 0,
@@ -523,12 +541,20 @@ export async function runRevaluation({
   timeoutMs = 120000
 } = {}) {
   const runStartedAt = Date.now();
+  const effectiveCardId = String(cardId || '').trim();
+  const effectiveMode = effectiveCardId ? 'single' : mode;
+  if (effectiveMode === 'single' && !effectiveCardId) {
+    throw new Error('cardId is required when mode is "single".');
+  }
   const effectiveConcurrency = Math.max(1, Math.min(6, Number(concurrency) || 1));
   const { cards, statusMap, existingValuations } = loadVaultCatalog(repoRoot);
   const validCardIds = new Set(cards.map(c => c.id));
   const ownedCount = cards.filter(c => !isEffectiveMissing(c, statusMap)).length;
 
-  let targets = selectTargetCards(cards, statusMap, existingValuations, mode, nowMs);
+  let targets = selectTargetCards(cards, statusMap, existingValuations, effectiveMode, nowMs, { cardId: effectiveCardId });
+  if (effectiveMode === 'single' && targets.length === 0) {
+    throw new Error(`Card "${effectiveCardId}" was not found as an owned card in the vault.`);
+  }
   if (maxCards > 0 && targets.length > maxCards) {
     // Prioritize Tier 1 high-value cards first when capped
     const t1 = targets.filter(isTier1Card);
@@ -555,7 +581,8 @@ export async function runRevaluation({
   const needsRationaleUpgrade = [];
   const rejectedForRetry = [];
 
-  const { tier1Batches, tier2Batches } = partitionAndBatchCards(targets);
+  const forceTier1 = effectiveMode === 'high-value' || effectiveMode === 'single';
+  const { tier1Batches, tier2Batches } = partitionAndBatchCards(targets, { forceTier1 });
   const cardById = new Map(targets.map(c => [c.id, c]));
 
   async function processBatches(batches, tier, requireRationale, allowRetry = true) {
@@ -641,7 +668,7 @@ export async function runRevaluation({
     fxSource,
     provider: providerName,
     model,
-    lastRunMode: mode,
+    lastRunMode: effectiveMode,
     ownedTotal: ownedCount,
     evaluated,
     failed
@@ -659,7 +686,7 @@ export async function runRevaluation({
 
   const summary = [
     `## Valuation Agent Run (${asOfDate})`,
-    `- **Mode:** \`${mode}\` · **Provider:** \`${providerName}\` (\`${model}\`)`,
+    `- **Mode:** \`${effectiveMode}${effectiveCardId ? ` (${effectiveCardId})` : ''}\` · **Provider:** \`${providerName}\` (\`${model}\`)`,
     `- **FX Rate:** £${fxRateUsdToGbp} / $1 USD (${fxSource})`,
     `- **Target Cards:** ${targets.length} · **Evaluated:** ${evaluated} · **Failed:** ${failed}`,
     `- **Vault Totals in \`js/valuations.json\`:** ${Object.keys(valuations.cards).length} priced cards (${valuations.stats.verifiedComps} verified comps · ${valuations.stats.tierComps} tier comps · ${valuations.stats.estimated} estimated)`,
@@ -676,6 +703,7 @@ export async function runRevaluation({
 function parseCliArgs(argv) {
   const out = {
     mode: 'unpriced',
+    cardId: '',
     provider: 'gemini',
     model: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
     maxCards: 0,
@@ -685,6 +713,7 @@ function parseCliArgs(argv) {
   };
   for (const arg of argv) {
     if (arg.startsWith('--mode=')) out.mode = arg.slice('--mode='.length).trim() || 'unpriced';
+    else if (arg.startsWith('--card-id=')) out.cardId = arg.slice('--card-id='.length).trim();
     else if (arg.startsWith('--provider=')) out.provider = arg.slice('--provider='.length).trim() || 'gemini';
     else if (arg.startsWith('--model=')) out.model = arg.slice('--model='.length).trim() || out.model;
     else if (arg.startsWith('--max-cards=')) out.maxCards = Math.max(0, parseInt(arg.slice('--max-cards='.length), 10) || 0);
@@ -692,16 +721,18 @@ function parseCliArgs(argv) {
     else if (arg.startsWith('--time-budget-mins=')) out.timeBudgetMins = Math.max(0, Number(arg.slice('--time-budget-mins='.length)) || 0);
     else if (arg === '--dry-run') out.dryRun = true;
   }
+  if (out.cardId) out.mode = 'single';
   return out;
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const opts = parseCliArgs(process.argv.slice(2));
-  console.log(`[revalue-vault] Starting mode=${opts.mode} provider=${opts.provider} model=${opts.model} maxCards=${opts.maxCards || 'all'} concurrency=${opts.concurrency} timeBudgetMins=${opts.timeBudgetMins || 'none'} dryRun=${opts.dryRun}`);
+  console.log(`[revalue-vault] Starting mode=${opts.mode}${opts.cardId ? ` cardId=${opts.cardId}` : ''} provider=${opts.provider} model=${opts.model} maxCards=${opts.maxCards || 'all'} concurrency=${opts.concurrency} timeBudgetMins=${opts.timeBudgetMins || 'none'} dryRun=${opts.dryRun}`);
   runRevaluation({
     repoRoot: process.cwd(),
     mode: opts.mode,
+    cardId: opts.cardId,
     providerName: opts.provider,
     model: opts.model,
     maxCards: opts.maxCards,

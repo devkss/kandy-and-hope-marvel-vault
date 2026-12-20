@@ -3844,9 +3844,25 @@ body.dark-vault .add-validation-box.is-warn { color: #fde047; }
   flex-direction: column;
   gap: 10px;
 }
+.val-info-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.val-info-actions-row .btn-primary {
+  flex: 1 1 220px;
+  justify-content: center;
+}
+.val-info-actions-row .btn-soft {
+  flex: 0 1 auto;
+  justify-content: center;
+}
 @media (max-width: 560px) {
   .val-info-prices {
     grid-template-columns: 1fr;
+  }
+  .val-info-actions-row .btn-soft {
+    flex: 1 1 100%;
   }
   .status-value-pair {
     grid-template-columns: 1fr;
