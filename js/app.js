@@ -373,6 +373,8 @@
     customStore: loadLocalCustomStore(),
     remoteCustomStore: { cards: [], deletedIds: [] },
     remoteCustomLoaded: false,
+    valuations: null,
+    valuationsLoaded: false,
     pendingLocalPhotosCount: 0,
     sessionPhotos: {},
     realPhotoLoaded: {},
@@ -431,13 +433,94 @@
     return c.serial;
   }
 
-  function getCardValBounds(c) {
-    if (isCardMissing(c)) return { low: 0, high: 0 };
-    const ov = getCardOverride(c);
-    if (ov && typeof ov.valLow === 'number' && typeof ov.valHigh === 'number') {
-      return { low: ov.valLow, high: ov.valHigh };
+  function isOverrideManualValue(ov) {
+    if (!ov || typeof ov !== 'object') return false;
+    if (ov.valManual === true) return true;
+    return (typeof ov.valLow === 'number' && ov.valLow > 0) || (typeof ov.valHigh === 'number' && ov.valHigh > 0);
+  }
+
+  function getCardValMeta(c) {
+    if (isCardMissing(c)) {
+      return { low: 0, high: 0, mid: 0, source: 'missing', hasAutoEstimate: false };
     }
-    return { low: c.valLow || 0, high: c.valHigh || 0 };
+    const autoEntry = state.valuations && state.valuations.cards && state.valuations.cards[c.id];
+    const hasAutoEstimate = Boolean(autoEntry && ((autoEntry.low || 0) > 0 || (autoEntry.high || 0) > 0));
+    const ov = getCardOverride(c);
+
+    if (isOverrideManualValue(ov)) {
+      const low = Math.max(0, Number(ov.valLow) || 0);
+      const high = Math.max(low, Number(ov.valHigh) || 0);
+      return {
+        low,
+        high,
+        mid: Math.round((low + high) / 2),
+        source: 'manual',
+        basis: 'manual',
+        note: 'Manually set by vault owner',
+        sourceTitle: 'Manual Override',
+        updatedAt: ov.valUpdatedAt || ov.updatedAt || null,
+        hasAutoEstimate,
+        autoEntry: hasAutoEstimate ? autoEntry : null
+      };
+    }
+
+    if (hasAutoEstimate) {
+      const low = Math.max(0, Number(autoEntry.low) || 0);
+      const high = Math.max(low, Number(autoEntry.high) || 0);
+      return {
+        low,
+        high,
+        mid: Math.round((low + high) / 2),
+        source: 'agent',
+        basis: autoEntry.basis || 'estimated',
+        note: autoEntry.note || '',
+        sourceTitle: autoEntry.sourceTitle || '',
+        rationale: autoEntry.rationale || '',
+        comps: Array.isArray(autoEntry.comps) ? autoEntry.comps : [],
+        updatedAt: autoEntry.updatedAt || (state.valuations && state.valuations.updatedAt) || null,
+        hasAutoEstimate: true,
+        autoEntry
+      };
+    }
+
+    const low = Math.max(0, Number(c.valLow) || 0);
+    const high = Math.max(low, Number(c.valHigh) || 0);
+    return {
+      low,
+      high,
+      mid: Math.round((low + high) / 2),
+      source: (low > 0 || high > 0) ? 'base' : 'unpriced',
+      basis: (low > 0 || high > 0) ? 'base' : 'unpriced',
+      note: (low > 0 || high > 0) ? (c.isCustom ? 'Initial estimate entered in Add Card' : 'Base vault benchmark estimate') : '',
+      sourceTitle: c.isCustom ? 'Starting Estimate' : 'Base Catalog',
+      updatedAt: c.updatedAt || null,
+      hasAutoEstimate: false,
+      autoEntry: null
+    };
+  }
+
+  function getCardValBounds(c) {
+    const meta = getCardValMeta(c);
+    return { low: meta.low, high: meta.high };
+  }
+
+  function buildCompSearchLinks(card) {
+    const parts = [
+      card.set || '2026 Topps Marvel',
+      card.character || '',
+      card.cardNum ? String(card.cardNum).replace(/^#/, '') : '',
+      card.parallel && !/^base card$/i.test(card.parallel) ? card.parallel : '',
+      card.printRun ? `/${card.printRun}` : '',
+      card.grade ? String(card.grade).replace(/\s*(Gem Mint|Mint)$/i, '') : ''
+    ].filter(Boolean);
+    const query = parts.join(' ').replace(/\s+/g, ' ').trim();
+    const enc = encodeURIComponent(query);
+    return {
+      query,
+      ebayUkUrl: `https://www.ebay.co.uk/sch/i.html?_nkw=${enc}&LH_Sold=1&LH_Complete=1&_sop=13`,
+      priceChartingUrl: `https://www.pricecharting.com/search-products?q=${enc}&type=prices`,
+      point130Url: `https://130point.com/sales/`
+    };
   }
 
   const fmtGBP = (n) => '£' + Math.round(n).toLocaleString('en-GB');
@@ -459,10 +542,9 @@
     const ovMissing = typeof ov.missing === 'boolean' ? ov.missing : baseMissing;
     if (ovMissing !== baseMissing) return false;
     if (ovMissing) return true; // Both missing -> redundant
+    if (isOverrideManualValue(ov)) return false;
     const ovSerial = (ov.serial || '').trim();
     if (ovSerial && ovSerial !== base.serial) return false;
-    if (typeof ov.valLow === 'number' && ov.valLow !== (base.valLow || 0)) return false;
-    if (typeof ov.valHigh === 'number' && ov.valHigh !== (base.valHigh || 0)) return false;
     return true;
   }
 
@@ -494,11 +576,13 @@
         const remMissing = rem && typeof rem.missing === 'boolean' ? rem.missing : (card ? Boolean(card.missing) : false);
         const locSerial = (loc && loc.serial) || (card ? card.serial : '');
         const remSerial = (rem && rem.serial) || (card ? card.serial : '');
-        const locLow = (loc && typeof loc.valLow === 'number') ? loc.valLow : (card ? (card.valLow || 0) : 0);
-        const remLow = (rem && typeof rem.valLow === 'number') ? rem.valLow : (card ? (card.valLow || 0) : 0);
-        const locHigh = (loc && typeof loc.valHigh === 'number') ? loc.valHigh : (card ? (card.valHigh || 0) : 0);
-        const remHigh = (rem && typeof rem.valHigh === 'number') ? rem.valHigh : (card ? (card.valHigh || 0) : 0);
-        if (locMissing !== remMissing || (!locMissing && (locSerial !== remSerial || locLow !== remLow || locHigh !== remHigh))) {
+        const locManual = isOverrideManualValue(loc);
+        const remManual = isOverrideManualValue(rem);
+        const locLow = locManual ? (loc.valLow || 0) : 0;
+        const remLow = remManual ? (rem.valLow || 0) : 0;
+        const locHigh = locManual ? (loc.valHigh || 0) : 0;
+        const remHigh = remManual ? (rem.valHigh || 0) : 0;
+        if (locMissing !== remMissing || (!locMissing && (locSerial !== remSerial || locManual !== remManual || locLow !== remLow || locHigh !== remHigh))) {
           driftItems.push(card ? `${card.character} (${card.parallel})` : id);
         }
       });
@@ -603,6 +687,24 @@
       return true;
     } catch (_) {
       // Offline / file:// open — keep localStorage overrides
+      return false;
+    }
+  }
+
+  // Pull live js/valuations.json overlay on boot (written by quarterly / on-demand Gemini valuation agent)
+  async function loadRemoteValuations(opts = {}) {
+    try {
+      const res = await fetch(`js/valuations.json?v=${Date.now()}`, { cache: 'no-store' });
+      if (!res.ok) return false;
+      const data = await res.json();
+      if (!data || typeof data !== 'object' || !data.cards) return false;
+      state.valuations = data;
+      state.valuationsLoaded = true;
+      if (!opts.skipRender && state.activeTab === 'values') {
+        renderValuesTab();
+      }
+      return true;
+    } catch (_) {
       return false;
     }
   }
@@ -2792,18 +2894,41 @@
   let currentModalCard = null;
   let currentModalShowValue = false;
   let pendingModalMissingState = false;
+  let modalInitialValLow = 0;
+  let modalInitialValHigh = 0;
+  let pendingValReset = false;
   let cardModalSession = 0;
   let cardModalStageTimer = null;
   let addModalSession = 0;
   let addModalCloseTimer = null;
 
+  function formatBasisBadge(meta) {
+    if (!meta) return { cls: 'is-est', label: '~ Est.' };
+    if (meta.source === 'manual') return { cls: 'is-manual', label: '✎ Manual' };
+    if (meta.source === 'agent') {
+      if (meta.basis === 'verified-comp') return { cls: 'is-comp', label: '✓ Comp' };
+      if (meta.basis === 'tier-comp') return { cls: 'is-tier', label: '≈ Tier' };
+      return { cls: 'is-est', label: '~ Est.' };
+    }
+    if (meta.source === 'base') return { cls: 'is-base', label: 'Base Est.' };
+    return { cls: 'is-est', label: 'Unpriced' };
+  }
+
+  function formatAuditDateShort(tsOrIso) {
+    if (!tsOrIso) return '';
+    const d = typeof tsOrIso === 'number' ? new Date(tsOrIso) : new Date(String(tsOrIso));
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+  }
+
   function renderModalDetails(card) {
     const missing = isCardMissing(card);
     const serial = getCardSerial(card);
-    const { low, high } = getCardValBounds(card);
+    const valMeta = getCardValMeta(card);
+    const { low, high, mid } = valMeta;
     const valText = missing
       ? '£0 (Missing from collection)'
-      : (low === high ? fmtGBP(low) : `${fmtGBP(low)} – ${fmtGBP(high)} (Mid ${fmtGBP(cardVal(card, 'mid'))})`);
+      : (low === high ? fmtGBP(low) : `${fmtGBP(low)} – ${fmtGBP(high)} (Mid ${fmtGBP(mid)})`);
 
     const details = [
       ['Collection Status', missing ? '🔍 Missing (Chasing)' : '✅ Owned in Collection'],
@@ -2821,6 +2946,40 @@
       <div class="detail-item"><span>${escHtml(k)}</span><strong>${escHtml(v)}</strong></div>
     `).join('');
 
+    // Valuation provenance + 1-click live comp links (strictly Values context only!)
+    const valMetaEl = document.getElementById('modal-val-meta');
+    if (valMetaEl) {
+      if (currentModalShowValue && !missing) {
+        const badge = formatBasisBadge(valMeta);
+        const dateStr = formatAuditDateShort(valMeta.updatedAt || (state.valuations && state.valuations.asOfDate));
+        const links = buildCompSearchLinks(card);
+        const showInfoBtn = mid >= 50;
+        valMetaEl.hidden = false;
+        valMetaEl.innerHTML = `
+          <div class="modal-val-meta-top">
+            <span class="val-basis-chip ${badge.cls}">${escHtml(badge.label)}</span>
+            ${valMeta.sourceTitle ? `<span class="modal-val-source">${escHtml(valMeta.sourceTitle)}</span>` : ''}
+            ${dateStr ? `<span class="modal-val-date">${escHtml(dateStr)}</span>` : ''}
+            ${showInfoBtn ? `<button type="button" class="btn-val-info" id="modal-open-val-info-btn">ⓘ Full Breakdown</button>` : ''}
+          </div>
+          ${valMeta.note ? `<p class="modal-val-note">${escHtml(valMeta.note)}</p>` : ''}
+          <div class="comp-links-row">
+            <span class="comp-links-label">Live Comps:</span>
+            <a href="${escHtml(links.ebayUkUrl)}" target="_blank" rel="noopener noreferrer" class="comp-link-chip">eBay UK Sold ↗</a>
+            <a href="${escHtml(links.priceChartingUrl)}" target="_blank" rel="noopener noreferrer" class="comp-link-chip">PriceCharting ↗</a>
+            <a href="${escHtml(links.point130Url)}" target="_blank" rel="noopener noreferrer" class="comp-link-chip" title="Paste: ${escHtml(links.query)}">130point ↗</a>
+          </div>
+        `;
+        const infoBtn = document.getElementById('modal-open-val-info-btn');
+        if (infoBtn && typeof openValInfoModal === 'function') {
+          infoBtn.addEventListener('click', () => openValInfoModal(card));
+        }
+      } else {
+        valMetaEl.hidden = true;
+        valMetaEl.innerHTML = '';
+      }
+    }
+
     // Apply/remove greyscale filter on modal preview immediately to match status!
     document.getElementById('modal-drop-preview').classList.toggle('is-missing', missing);
   }
@@ -2830,6 +2989,8 @@
     const box = document.getElementById('modal-status-studio');
     const pill = document.getElementById('modal-status-pill');
     const toggleBtn = document.getElementById('modal-toggle-status-btn');
+    const editValBtn = document.getElementById('modal-edit-val-btn');
+    const resetValBtn = document.getElementById('status-reset-val-btn');
     const fields = document.getElementById('status-edit-fields');
     const valueFieldWrap = document.getElementById('status-value-field-wrap');
     const saveRow = document.getElementById('status-save-row');
@@ -2857,9 +3018,18 @@
       if (markOwnedWrap) markOwnedWrap.style.display = 'none';
     }
 
-    // Only expose GBP input when opened from the Estimated Values tab
+    if (editValBtn) {
+      editValBtn.hidden = !(currentModalShowValue && !draftMissing);
+      editValBtn.textContent = showEditor ? '✕ Cancel Edit' : '✏️ Edit Value';
+    }
+    if (resetValBtn) {
+      const valMeta = getCardValMeta(card);
+      resetValBtn.hidden = !(currentModalShowValue && !draftMissing && valMeta.source === 'manual' && valMeta.hasAutoEstimate && !pendingValReset);
+    }
+
+    // Only expose GBP inputs when opened from the Estimated Values tab
     if (valueFieldWrap) {
-      valueFieldWrap.style.display = currentModalShowValue ? 'block' : 'none';
+      valueFieldWrap.style.display = currentModalShowValue ? 'grid' : 'none';
     }
     fields.classList.toggle('single-col', !currentModalShowValue);
     fields.classList.toggle('visible', showEditor && !draftMissing);
@@ -2949,8 +3119,15 @@
     renderModalDetails(card);
 
     const missing = isCardMissing(card);
+    const valBounds = getCardValBounds(card);
+    modalInitialValLow = valBounds.low;
+    modalInitialValHigh = valBounds.high;
+    pendingValReset = false;
     document.getElementById('status-serial-input').value = getCardSerial(card);
-    document.getElementById('status-value-input').value = cardVal(card, 'mid');
+    const lowEl = document.getElementById('status-val-low-input');
+    const highEl = document.getElementById('status-val-high-input');
+    if (lowEl) lowEl.value = valBounds.low;
+    if (highEl) highEl.value = valBounds.high;
     const statusMsg = document.getElementById('modal-status-msg');
     statusMsg.textContent = '';
     statusMsg.className = 'upload-status';
@@ -2971,6 +3148,7 @@
     cardModalStageTimer = null;
     clearStagedCardPhoto(false);
     currentModalCard = null;
+    pendingValReset = false;
     closeModalDialog(document.getElementById('card-modal'));
   }
 
@@ -2987,25 +3165,56 @@
     } else {
       const serialInput = (document.getElementById('status-serial-input').value || '').trim();
       const finalSerial = serialInput || (card.printRun ? `/${card.printRun}` : 'Unnumbered');
-      // Preserve existing effective valuation bounds unless explicitly edited in Estimated Values context
-      const existingBounds = getCardValBounds(card);
-      let valLow = existingBounds.low;
-      let valHigh = existingBounds.high;
-      if (currentModalShowValue) {
-        const valNum = Math.max(0, parseInt(document.getElementById('status-value-input').value || '0', 10) || 0);
-        valLow = valNum;
-        valHigh = valNum;
+      const existingOv = getCardOverride(card);
+      const hadManualLock = isOverrideManualValue(existingOv);
+      let valLow = 0;
+      let valHigh = 0;
+      let valManual = false;
+      let valUpdatedAt = existingOv && existingOv.valUpdatedAt;
+
+      if (pendingValReset) {
+        valLow = 0;
+        valHigh = 0;
+        valManual = false;
+        valUpdatedAt = undefined;
+      } else if (currentModalShowValue) {
+        const lowEl = document.getElementById('status-val-low-input');
+        const highEl = document.getElementById('status-val-high-input');
+        const inLow = Math.max(0, parseInt((lowEl && lowEl.value) || '0', 10) || 0);
+        const inHighRaw = Math.max(0, parseInt((highEl && highEl.value) || '0', 10) || 0);
+        const inHigh = Math.max(inLow, inHighRaw);
+        const valChanged = inLow !== modalInitialValLow || inHigh !== modalInitialValHigh;
+        if (valChanged) {
+          valLow = inLow;
+          valHigh = inHigh;
+          valManual = true;
+          valUpdatedAt = Date.now();
+        } else if (hadManualLock) {
+          valLow = existingOv.valLow || 0;
+          valHigh = existingOv.valHigh || 0;
+          valManual = true;
+        }
+      } else if (hadManualLock) {
+        valLow = existingOv.valLow || 0;
+        valHigh = existingOv.valHigh || 0;
+        valManual = true;
       }
+
       const hadPhotoAlready = Boolean(state.sessionPhotos[card.id] || state.realPhotoLoaded[card.id] === true || (state.stagedCardPhoto && currentModalCard && currentModalCard.id === card.id));
       state.statusOverrides[card.id] = {
         missing: false,
         serial: finalSerial,
         valLow,
         valHigh,
+        ...(valManual ? { valManual: true, valUpdatedAt: valUpdatedAt || Date.now() } : {}),
         ...(hadPhotoAlready ? {} : { needsPhoto: true }),
         updatedAt: Date.now()
       };
     }
+    pendingValReset = false;
+    const nextBounds = getCardValBounds(card);
+    modalInitialValLow = nextBounds.low;
+    modalInitialValHigh = nextBounds.high;
     saveLocalStatusOverrides(state.statusOverrides);
     renderModalDetails(card);
     attachSmartImage(document.getElementById('modal-img'), card, null);
@@ -4712,7 +4921,49 @@
       showToast('GitHub token disconnected.');
     });
 
-    // Card Modal: Status Toggle & Save controls
+    // Card Modal: Status Toggle, Direct Value Edit & Reset controls
+    const editValBtn = document.getElementById('modal-edit-val-btn');
+    if (editValBtn) {
+      editValBtn.addEventListener('click', () => {
+        if (!currentModalCard || !currentModalShowValue) return;
+        const fields = document.getElementById('status-edit-fields');
+        const nextOpen = !fields.classList.contains('visible');
+        pendingValReset = false;
+        const curBounds = getCardValBounds(currentModalCard);
+        modalInitialValLow = curBounds.low;
+        modalInitialValHigh = curBounds.high;
+        const lowEl = document.getElementById('status-val-low-input');
+        const highEl = document.getElementById('status-val-high-input');
+        if (lowEl) lowEl.value = curBounds.low;
+        if (highEl) highEl.value = curBounds.high;
+        syncModalStatusUI(currentModalCard, pendingModalMissingState, nextOpen);
+        const msg = document.getElementById('modal-status-msg');
+        msg.textContent = nextOpen
+          ? 'Adjust Est. Low / High (£) to lock a manual override, or edit Serial # only — then click Save.'
+          : '';
+        msg.className = 'upload-status';
+        if (nextOpen && lowEl) lowEl.focus();
+      });
+    }
+
+    const resetValBtn = document.getElementById('status-reset-val-btn');
+    if (resetValBtn) {
+      resetValBtn.addEventListener('click', () => {
+        if (!currentModalCard) return;
+        const meta = getCardValMeta(currentModalCard);
+        if (!meta.hasAutoEstimate || !meta.autoEntry) return;
+        pendingValReset = true;
+        const lowEl = document.getElementById('status-val-low-input');
+        const highEl = document.getElementById('status-val-high-input');
+        if (lowEl) lowEl.value = meta.autoEntry.low;
+        if (highEl) highEl.value = meta.autoEntry.high;
+        syncModalStatusUI(currentModalCard, pendingModalMissingState, true);
+        const msg = document.getElementById('modal-status-msg');
+        msg.textContent = `Auto estimate (${fmtGBP(meta.autoEntry.low)}–${fmtGBP(meta.autoEntry.high)}) staged — click Save to GitHub or Save Locally to unlock manual override.`;
+        msg.className = 'upload-status ok';
+      });
+    }
+
     document.getElementById('modal-toggle-status-btn').addEventListener('click', () => {
       if (!currentModalCard) return;
       const nextMissing = !pendingModalMissingState;
@@ -5045,7 +5296,8 @@
       await verifyStoredGitHubPermissions();
       await Promise.allSettled([
         loadRemoteStatusOverrides({ skipRender: true }),
-        loadRemoteCustomCards({ skipRender: true })
+        loadRemoteCustomCards({ skipRender: true }),
+        loadRemoteValuations({ skipRender: true })
       ]);
       await hydrateLocalPhotoBlobs({ skipRender: true });
       renderActiveTab();

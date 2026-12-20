@@ -525,26 +525,37 @@
           <h2 id="modal-title" style="font-family:'Fredoka',sans-serif;font-size:1.85rem;margin:0 0 4px;"></h2>
           <p id="modal-subtitle" style="margin:0;color:var(--text-muted);font-weight:700;"></p>
           <div id="modal-details" class="detail-list"></div>
+          <div id="modal-val-meta" class="modal-val-meta" hidden></div>
 
-          <!-- Collection Status Control (Missing <-> Collected + Serial Editor) -->
+          <!-- Collection Status Control (Missing <-> Collected + Serial & Value Editor) -->
           <div class="status-studio" id="modal-status-studio" hidden>
             <div class="status-studio-top">
               <span id="modal-status-pill" class="status-pill-owned">✅ Owned in Collection</span>
-              <button id="modal-toggle-status-btn" class="btn btn-soft" style="padding:6px 13px;font-size:0.78rem;">Mark as Missing</button>
+              <div class="status-studio-btns">
+                <button type="button" id="modal-edit-val-btn" class="btn btn-soft" style="padding:6px 13px;font-size:0.78rem;" hidden>✏️ Edit Value</button>
+                <button type="button" id="modal-toggle-status-btn" class="btn btn-soft" style="padding:6px 13px;font-size:0.78rem;">Mark as Missing</button>
+              </div>
             </div>
             <div id="status-edit-fields" class="status-edit-fields">
               <div>
                 <label for="status-serial-input">Card Serial # (e.g. 03/5)</label>
                 <input type="text" id="status-serial-input" placeholder="/5" />
               </div>
-              <div id="status-value-field-wrap" style="display:none;">
-                <label for="status-value-input">Est. Value (£ GBP)</label>
-                <input type="number" id="status-value-input" min="0" step="1" placeholder="0" />
+              <div id="status-value-field-wrap" class="status-value-pair" style="display:none;">
+                <div>
+                  <label for="status-val-low-input">Est. Low (£)</label>
+                  <input type="number" id="status-val-low-input" min="0" step="1" placeholder="0" />
+                </div>
+                <div>
+                  <label for="status-val-high-input">Est. High (£)</label>
+                  <input type="number" id="status-val-high-input" min="0" step="1" placeholder="0" />
+                </div>
               </div>
             </div>
             <div id="status-save-row" class="status-save-row">
-              <button id="status-save-gh-btn" class="btn btn-success" style="padding:7px 13px;font-size:0.78rem;">☁️ Save Status to GitHub</button>
-              <button id="status-save-local-btn" class="btn btn-soft" style="padding:7px 13px;font-size:0.78rem;">💾 Save Locally Only (This PC)</button>
+              <button type="button" id="status-save-gh-btn" class="btn btn-success" style="padding:7px 13px;font-size:0.78rem;">☁️ Save Status to GitHub</button>
+              <button type="button" id="status-save-local-btn" class="btn btn-soft" style="padding:7px 13px;font-size:0.78rem;">💾 Save Locally Only (This PC)</button>
+              <button type="button" id="status-reset-val-btn" class="btn btn-soft" style="padding:7px 12px;font-size:0.76rem;" hidden>↺ Reset to Auto Estimate</button>
             </div>
             <div id="modal-status-msg" class="upload-status" aria-live="polite"></div>
             <div id="custom-card-actions" class="custom-card-actions" hidden>

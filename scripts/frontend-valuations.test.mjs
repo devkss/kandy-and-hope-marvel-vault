@@ -1,0 +1,275 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+
+function loadAppContext(opts = {}) {
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'js', 'app.js'), 'utf8');
+  const openIdx = appSrc.indexOf('(function () {');
+  const closeIdx = appSrc.lastIndexOf('})();');
+  assert.ok(openIdx !== -1 && closeIdx !== -1, 'app.js must be wrapped in an IIFE');
+  const inner = appSrc.slice(openIdx + '(function () {'.length, closeIdx);
+
+  const elements = new Map();
+  function makeEl(id = '') {
+    const classes = new Set();
+    return {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      style: {},
+      dataset: {},
+      className: '',
+      classList: {
+        add: (...c) => c.forEach(x => classes.add(x)),
+        remove: (...c) => c.forEach(x => classes.delete(x)),
+        toggle: (c, force) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains: (c) => classes.has(c)
+      },
+      setAttribute() {},
+      getAttribute() { return ''; },
+      removeAttribute() {},
+      hasAttribute() { return false; },
+      getClientRects() { return []; },
+      focus() {},
+      addEventListener() {},
+      appendChild() {},
+      insertBefore() {},
+      remove() {},
+      closest() { return null; },
+      querySelector() { return makeEl(); },
+      querySelectorAll() { return []; },
+      hasChildNodes() { return false; }
+    };
+  }
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  const storage = new Map();
+  const baseCards = opts.baseCards || [
+    { id: 'c-missing', display: 1, owner: 'Hope', set: '2026 Topps Chrome Marvel', cardNum: '#138', character: 'Moon Girl', subset: 'Base', parallel: 'Red Refractor', serial: '/5', printRun: 5, format: 'Hobby', odds: '1:500', valLow: 0, valHigh: 0, grade: null, tags: [], orientation: 'portrait', folder: 'display-1-moon-girl', baseFilename: 'mg_red', recommendedPath: 'assets/cards/display-1-moon-girl/mg_red.jpg', missing: true },
+    { id: 'c-legacy-zero', display: 101, owner: 'Kandy', set: '2026 Topps Chrome Marvel', cardNum: '#FF-02', character: 'Human Torch', subset: 'Future Foundation', parallel: 'Future Foundation', serial: 'Unnumbered', printRun: null, format: 'All', odds: 'Insert', valLow: 0, valHigh: 0, grade: null, tags: ['Insert'], orientation: 'portrait', folder: 'display-4-chrome-inserts', baseFilename: 'ff02', recommendedPath: 'assets/cards/display-4-chrome-inserts/ff02.jpg', missing: true },
+    { id: 'c-base-priced', display: 3, owner: 'Kandy', set: '2026 Topps Chrome Marvel', cardNum: '#199', character: 'Wolverine', subset: 'Base', parallel: 'Gold Wave Refractor', serial: '12/50', printRun: 50, format: 'Hobby', odds: '1:120', valLow: 250, valHigh: 350, grade: 'ACE 10 Gem Mint', tags: ['ACE 10'], orientation: 'portrait', folder: 'display-3-chrome-hits', baseFilename: 'wolv_gold', recommendedPath: 'assets/cards/display-3-chrome-hits/wolv_gold.jpg', missing: false }
+  ];
+
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    Set,
+    Map,
+    Array,
+    Object,
+    JSON,
+    URL,
+    encodeURIComponent,
+    parseInt,
+    parseFloat,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Error,
+    Promise,
+    HTMLElement: class HTMLElement {},
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn) => fn(),
+    cancelAnimationFrame() {},
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k)
+    },
+    document: {
+      body: makeEl('body'),
+      activeElement: null,
+      getElementById: getEl,
+      querySelector: () => makeEl(),
+      querySelectorAll: () => [],
+      createElement: () => makeEl(),
+      createDocumentFragment: () => ({ appendChild() {} }),
+      addEventListener() {},
+      contains: () => true
+    },
+    window: {
+      VAULT_CARDS: baseCards,
+      VAULT_DISPLAYS: [
+        { id: 1, owner: 'Hope', title: 'Moon Girl Rainbow', shortTitle: 'Moon Girl' },
+        { id: 3, owner: 'Kandy', title: 'Chrome Base', shortTitle: 'Chrome Base' },
+        { id: 5, owner: 'Kandy', title: 'Neon Base', shortTitle: 'Neon Base' },
+        { id: 101, owner: 'Kandy', title: 'Future Foundation', shortTitle: 'Future Foundation', isChromeInsert: true }
+      ],
+      VAULT_SETS: [],
+      VAULT_ODDS: [],
+      VAULT_CHASES: [],
+      VAULT_CHARACTER_BIOS: {},
+      location: { hash: '' },
+      matchMedia: () => ({ matches: false }),
+      addEventListener() {}
+    },
+    history: { replaceState() {} },
+    fetch: opts.fetchImpl || (async () => ({ ok: false, status: 404 }))
+  };
+  sandbox.globalThis = sandbox;
+
+  const instrumented = `${inner}
+  globalThis.__testExports = {
+    state,
+    getCardValMeta: typeof getCardValMeta === 'function' ? getCardValMeta : null,
+    getCardValBounds,
+    buildCompSearchLinks: typeof buildCompSearchLinks === 'function' ? buildCompSearchLinks : null,
+    loadRemoteValuations: typeof loadRemoteValuations === 'function' ? loadRemoteValuations : null,
+    openCardModal,
+    applyPendingCardStatus,
+    syncCardsArray,
+    isOverrideMatchingBase,
+    getEl: (id) => document.getElementById(id),
+    setPendingValReset: (v) => { if (typeof pendingValReset !== 'undefined') pendingValReset = v; }
+  };`;
+
+  vm.runInNewContext(instrumented, sandbox);
+  return sandbox.__testExports;
+}
+
+test('getCardValMeta resolves 4-tier precedence and unlocks legacy zero-valued collection-status entries', () => {
+  const ctx = loadAppContext();
+  assert.equal(typeof ctx.getCardValMeta, 'function', 'getCardValMeta must be defined in js/app.js');
+
+  const missingCard = { id: 'c-missing', missing: true, valLow: 0, valHigh: 0 };
+  const legacyZeroCard = { id: 'c-legacy-zero', missing: true, valLow: 0, valHigh: 0 };
+  const customStarterCard = { id: 'c-custom-1', isCustom: true, missing: false, valLow: 30, valHigh: 45 };
+
+  ctx.state.statusOverrides['c-legacy-zero'] = { missing: false, serial: 'Unnumbered', valLow: 0, valHigh: 0, updatedAt: 1000 };
+  ctx.state.valuations = {
+    version: 1,
+    asOfDate: '2026-12-20',
+    fxRateUsdToGbp: 0.785,
+    cards: {
+      'c-legacy-zero': { low: 8, high: 12, basis: 'tier-comp', note: 'Future Foundation insert comps', sourceTitle: 'PriceCharting', updatedAt: 2000 },
+      'c-missing': { low: 500, high: 700, basis: 'verified-comp', note: 'Should not show for missing card', updatedAt: 2000 }
+    }
+  };
+
+  // 1. Missing card stays £0 even if valuations.json has an entry
+  const missMeta = ctx.getCardValMeta(missingCard);
+  assert.equal(missMeta.source, 'missing');
+  assert.deepEqual({ ...ctx.getCardValBounds(missingCard) }, { low: 0, high: 0 });
+
+  // 2. Legacy zero-valued collection-status entry falls through to valuations.json
+  const legacyMeta = ctx.getCardValMeta(legacyZeroCard);
+  assert.equal(legacyMeta.source, 'agent');
+  assert.equal(legacyMeta.low, 8);
+  assert.equal(legacyMeta.high, 12);
+  assert.equal(legacyMeta.mid, 10);
+  assert.equal(legacyMeta.basis, 'tier-comp');
+  assert.deepEqual({ ...ctx.getCardValBounds(legacyZeroCard) }, { low: 8, high: 12 });
+
+  // 3. Option 1: Add Card starting estimate works before valuations.json, then yields to valuations.json
+  const starterBefore = ctx.getCardValMeta(customStarterCard);
+  assert.equal(starterBefore.source, 'base');
+  assert.deepEqual({ low: starterBefore.low, high: starterBefore.high }, { low: 30, high: 45 });
+
+  ctx.state.valuations.cards['c-custom-1'] = { low: 55, high: 75, basis: 'verified-comp', note: 'eBay sold comps', updatedAt: 3000 };
+  const starterAfter = ctx.getCardValMeta(customStarterCard);
+  assert.equal(starterAfter.source, 'agent');
+  assert.deepEqual({ low: starterAfter.low, high: starterAfter.high }, { low: 55, high: 75 });
+
+  // 4. Explicit valManual override wins over valuations.json
+  ctx.state.statusOverrides['c-custom-1'] = { missing: false, serial: '08/10', valLow: 90, valHigh: 110, valManual: true, valUpdatedAt: 4000, updatedAt: 4000 };
+  const manualMeta = ctx.getCardValMeta(customStarterCard);
+  assert.equal(manualMeta.source, 'manual');
+  assert.equal(manualMeta.hasAutoEstimate, true);
+  assert.deepEqual({ low: manualMeta.low, high: manualMeta.high }, { low: 90, high: 110 });
+});
+
+test('applyPendingCardStatus only locks valManual when Low/High £ inputs actually changed (serial-only edit stays unlocked)', () => {
+  const ctx = loadAppContext();
+  const card = {
+    id: 'c-base-priced',
+    display: 3,
+    owner: 'Kandy',
+    set: '2026 Topps Chrome Marvel',
+    cardNum: '#199',
+    character: 'Wolverine',
+    subset: 'Base',
+    parallel: 'Gold Wave Refractor',
+    serial: '12/50',
+    printRun: 50,
+    format: 'Hobby',
+    odds: '1:120',
+    valLow: 250,
+    valHigh: 350,
+    grade: 'ACE 10 Gem Mint',
+    tags: [],
+    recommendedPath: 'assets/cards/display-3-chrome-hits/wolv_gold.jpg',
+    missing: false
+  };
+  ctx.state.valuations = {
+    version: 1,
+    cards: {
+      'c-base-priced': { low: 280, high: 360, basis: 'verified-comp', note: 'Sold comps', updatedAt: 2000 }
+    }
+  };
+
+  // Open from Estimated Values tab, change ONLY serial #, keep Low/High untouched
+  ctx.openCardModal(card, true);
+  ctx.getEl('status-serial-input').value = '01/50';
+  ctx.applyPendingCardStatus(card);
+
+  const afterSerialOnly = ctx.state.statusOverrides['c-base-priced'];
+  assert.equal(afterSerialOnly.serial, '01/50');
+  assert.notEqual(afterSerialOnly.valManual, true, 'Serial-only edit must not lock valManual');
+  assert.equal(ctx.getCardValMeta(card).source, 'agent', 'Automated valuation must still apply after serial-only edit');
+
+  // Now change Low/High £ explicitly -> must set valManual: true
+  ctx.openCardModal(card, true);
+  ctx.getEl('status-val-low-input').value = '400';
+  ctx.getEl('status-val-high-input').value = '500';
+  ctx.applyPendingCardStatus(card);
+
+  const afterManualEdit = ctx.state.statusOverrides['c-base-priced'];
+  assert.equal(afterManualEdit.valManual, true);
+  assert.equal(afterManualEdit.valLow, 400);
+  assert.equal(afterManualEdit.valHigh, 500);
+  assert.equal(ctx.getCardValMeta(card).source, 'manual');
+
+  // Staged reset clears valManual and restores agent estimate
+  ctx.openCardModal(card, true);
+  ctx.setPendingValReset(true);
+  ctx.applyPendingCardStatus(card);
+  assert.notEqual(ctx.state.statusOverrides['c-base-priced'].valManual, true);
+  assert.equal(ctx.getCardValMeta(card).source, 'agent');
+  assert.deepEqual({ ...ctx.getCardValBounds(card) }, { low: 280, high: 360 });
+});
+
+test('buildCompSearchLinks builds clean eBay UK Sold, PriceCharting, and 130point URLs', () => {
+  const ctx = loadAppContext();
+  assert.equal(typeof ctx.buildCompSearchLinks, 'function', 'buildCompSearchLinks must be defined in js/app.js');
+
+  const links = ctx.buildCompSearchLinks({
+    set: '2026 Topps Neon Marvel',
+    cardNum: '#19',
+    character: 'Daredevil',
+    parallel: 'Black Sparkle Foil',
+    printRun: 10,
+    grade: 'ACE 10 Gem Mint'
+  });
+
+  assert.match(links.ebayUkUrl, /^https:\/\/www\.ebay\.co\.uk\/sch\/i\.html\?.*LH_Sold=1.*LH_Complete=1/);
+  assert.match(links.ebayUkUrl, /Daredevil/);
+  assert.match(links.priceChartingUrl, /^https:\/\/www\.pricecharting\.com\/search-products\?q=.*&type=prices/);
+  assert.match(links.point130Url, /^https:\/\/130point\.com\/sales\//);
+  assert.ok(links.query.includes('Daredevil') && links.query.includes('/10'));
+});
