@@ -1,10 +1,10 @@
 // ============================================================================
-// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.21)
+// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.22)
 // [DOC §2.1] Wrapped in an IIFE to keep global scope clean (zero dependencies).
 // See DESIGN.md at repository root — match any "[DOC §X.Y]" tag directly.
 // ============================================================================
 (function () {
-  const APP_VERSION = 'V1.21';
+  const APP_VERSION = 'V1.22';
   const ANIM_PREF_KEY = 'kh_vault_anim_paused_v1';
   const THEME_PREF_KEY = 'kh_vault_theme_v1';
   const VALID_TABS = new Set(['hope', 'chrome', 'neon', 'sapphire', 'explorer', 'sets', 'values']);
@@ -2651,6 +2651,40 @@
       unpricedPill.textContent = `⚠️ ${unpricedCount} unpriced card${unpricedCount === 1 ? '' : 's'} (£0)`;
     }
 
+    // Dynamic audit metadata & owner valuation agent bar
+    const valMetaRoot = state.valuations;
+    const hasAgentAudit = Boolean(valMetaRoot && valMetaRoot.asOfDate && Object.keys(valMetaRoot.cards || {}).length > 0);
+    const auditDateStr = hasAgentAudit ? formatAuditDateShort(valMetaRoot.asOfDate) : '26 Nov 2026';
+    const fxStr = hasAgentAudit && valMetaRoot.fxRateUsdToGbp
+      ? `£${Number(valMetaRoot.fxRateUsdToGbp).toFixed(3)} / $1 USD`
+      : '£0.763 / $1 USD';
+
+    const valHeaderSub = document.getElementById('val-header-sub');
+    if (valHeaderSub) {
+      valHeaderSub.innerHTML = hasAgentAudit
+        ? `Audited against live PriceCharting &amp; eBay UK/US completed sales (<strong>${escHtml(auditDateStr)} · ${escHtml(fxStr)}</strong>) via Gemini Search Grounding, including ACE 10/9 slab, Chrome Neon Etch &amp; bookend premiums.`
+        : `Audited against live PriceCharting &amp; eBay UK/US completed sales (<strong>${escHtml(auditDateStr)} · ${escHtml(fxStr)}</strong>) including ACE 10/9 slab, Chrome Neon Etch &amp; bookend premiums.`;
+    }
+    const valAuditText = document.getElementById('val-audit-text');
+    if (valAuditText) {
+      if (hasAgentAudit) {
+        const st = valMetaRoot.stats || {};
+        const pricedByAgent = Object.keys(valMetaRoot.cards || {}).length;
+        valAuditText.innerHTML = `🔍 <strong>Valuation Audit (${escHtml(auditDateStr)}):</strong> ${pricedByAgent} cards priced via <code>valuations.json</code> (${st.verifiedComps || 0} verified comps · ${st.tierComps || 0} tier comps · FX ${escHtml(fxStr)}). Cards £50+ include an <strong>ⓘ Info</strong> breakdown for eBay/buyer comparisons.`;
+      } else {
+        valAuditText.innerHTML = `🔍 <strong>Valuation Audit (${escHtml(auditDateStr)}):</strong> Benchmarked to eBay UK/US &amp; PriceCharting completed sales (FX ${escHtml(fxStr)}). Added custom cards from <code>custom-cards.json</code> are included live — click any row to inspect or adjust its GBP estimate.`;
+      }
+    }
+    const runUnpricedBtn = document.getElementById('val-run-unpriced-btn');
+    if (runUnpricedBtn && !valWorkflowPolling) {
+      runUnpricedBtn.textContent = unpricedCount > 0 ? `⚡ Price Unpriced Cards (${unpricedCount})` : '✅ All Cards Priced';
+      runUnpricedBtn.disabled = unpricedCount === 0;
+    }
+    const fallbackActionsLink = document.getElementById('val-actions-fallback-link');
+    if (fallbackActionsLink && state.gh && state.gh.owner && state.gh.repo) {
+      fallbackActionsLink.href = `https://github.com/${encodeURIComponent(state.gh.owner)}/${encodeURIComponent(state.gh.repo)}/actions/workflows/revalue-vault.yml`;
+    }
+
     // 3. Estimated Market Value Breakdown Table
     const summaryRows = [
       { label: 'Hope: Moon Girl Rainbow', owner: 'Hope', filter: c => c.display === 1 },
@@ -2679,7 +2713,7 @@
         </tr>
       `;
     }).join('') + `
-      <tr style="background:var(--surface-soft);font-weight:900;">
+      <tr style="background:var(--surface-soft);font-weight:800;">
         <td colspan="2">COMBINED VAULT TOTAL (HOPE + KANDY)</td>
         <td>${ownedAll.length}</td>
         <td class="${colClass('low')}" style="font-family:'JetBrains Mono',monospace;">${fmtGBP(grandLow)}</td>
@@ -2738,12 +2772,17 @@
       const rank = idx + 1;
       const rankClass = rank <= 3 ? `rank-${rank}` : '';
       const serial = getCardSerial(c);
-      const { low, high } = getCardValBounds(c);
-      const mid = Math.round((low + high) / 2);
+      const valMeta = getCardValMeta(c);
+      const { low, high, mid } = valMeta;
+      const badge = formatBasisBadge(valMeta);
+      const badgeTitle = valMeta.note ? `${badge.label}: ${valMeta.note}` : badge.label;
 
       const gradeInfo = parseGrade(c.grade);
       const gradeHTML = gradeInfo
         ? `<span class="val-grade-pill ${gradeInfo.score === '9' ? 'ace-9' : ''}">${escHtml(gradeInfo.label)}</span>`
+        : '';
+      const infoBtnHTML = mid >= 50
+        ? `<button type="button" class="btn-val-info" data-val-info-trigger aria-label="Valuation summary for ${escHtml(c.character)} (${escHtml(c.parallel)})" title="View valuation summary for eBay / buyer comparison">ⓘ Info</button>`
         : '';
 
       const tr = document.createElement('tr');
@@ -2757,7 +2796,10 @@
             <div class="val-thumb"><img alt="${escHtml(c.character)}" loading="lazy" decoding="async" /></div>
             <div class="val-card-info">
               <span class="val-card-name">${escHtml(c.character)}${c.artist ? ` <span style="font-weight:600;color:var(--text-muted);font-size:0.78rem;">(${escHtml(c.artist)})</span>` : ''}</span>
-              <span class="val-card-sub">${escHtml(c.set)} · ${escHtml(c.parallel)}</span>
+              <span class="val-card-sub">
+                ${escHtml(c.set)} · ${escHtml(c.parallel)}
+                ${mid > 0 ? `<span class="val-basis-chip ${badge.cls}" title="${escHtml(badgeTitle)}">${escHtml(badge.label)}</span>` : ''}
+              </span>
             </div>
           </div>
         </td>
@@ -2769,12 +2811,31 @@
           </div>
         </td>
         <td class="${colClass('low')}" style="font-family:'JetBrains Mono',monospace;">${fmtGBP(low)}</td>
-        <td class="${colClass('mid')}" style="font-family:'JetBrains Mono',monospace;">${fmtGBP(mid)}</td>
+        <td class="${colClass('mid')}" style="font-family:'JetBrains Mono',monospace;">
+          <div class="val-mid-cell">
+            <span>${fmtGBP(mid)}</span>
+            ${infoBtnHTML}
+          </div>
+        </td>
         <td class="${colClass('high')}" style="font-family:'JetBrains Mono',monospace;">${fmtGBP(high)}</td>
       `;
 
       const thumbImg = tr.querySelector('.val-thumb img');
       attachSmartImage(thumbImg, c, null, true);
+      const infoBtn = tr.querySelector('[data-val-info-trigger]');
+      if (infoBtn) {
+        infoBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openValInfoModal(c);
+        });
+        infoBtn.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            openValInfoModal(c);
+          }
+        });
+      }
       tr.addEventListener('click', () => openCardModal(c, true));
       tr.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -2822,6 +2883,291 @@
     }
 
     appendValRows(ROW_CHUNK);
+  }
+
+  // ==========================================================================
+  // £50+ VALUATION SUMMARY INFO POPUP & GITHUB ACTIONS VALUATION AGENT DISPATCH
+  // ==========================================================================
+  let currentValInfoCard = null;
+  let valWorkflowPolling = false;
+  let valPollTimer = null;
+
+  function buildFallbackRationale(card, meta) {
+    const serial = getCardSerial(card);
+    const parts = [];
+    const gradeStr = card.grade ? `graded ${card.grade}` : 'raw (One-Touch condition)';
+    parts.push(`${card.set} ${card.cardNum} ${card.character} (${card.parallel}${serial !== 'Unnumbered' ? `, serial ${serial}` : ''}), ${gradeStr}.`);
+    if (meta.source === 'manual') {
+      parts.push(`This range (${fmtGBP(meta.low)}–${fmtGBP(meta.high)}, Mid ${fmtGBP(meta.mid)}) was manually set by the vault owner based on direct market tracking.`);
+    } else if (meta.note) {
+      parts.push(`${meta.note}.`);
+    }
+    const factors = [];
+    if (card.printRun && card.printRun <= 50) factors.push(`short print run (/${card.printRun})`);
+    if (card.odds && card.odds !== 'Base / Parallel') factors.push(`pull odds ${card.odds}`);
+    if (card.grade) factors.push(`${card.grade} slab premium`);
+    if (Array.isArray(card.tags) && card.tags.includes('Alpha #1')) factors.push('Alpha #1 serial');
+    if (Array.isArray(card.tags) && card.tags.includes('Bookend')) factors.push('Bookend serial');
+    if (Array.isArray(card.tags) && card.tags.includes('Autograph')) factors.push('authentic autograph');
+    if (Array.isArray(card.tags) && card.tags.includes('Case Hit')) factors.push('SSP case hit');
+    if (factors.length) {
+      parts.push(`Key value drivers: ${factors.join(', ')}.`);
+    }
+    return parts.join(' ');
+  }
+
+  function buildValuationSummaryText(card) {
+    const meta = getCardValMeta(card);
+    const serial = getCardSerial(card);
+    const dateStr = formatAuditDateShort(meta.updatedAt || (state.valuations && state.valuations.asOfDate)) || 'Latest Audit';
+    const fxVal = state.valuations && state.valuations.fxRateUsdToGbp
+      ? `£${Number(state.valuations.fxRateUsdToGbp).toFixed(3)}/$1 USD`
+      : '£0.763/$1 USD';
+    const rationale = meta.rationale || buildFallbackRationale(card, meta);
+    const lines = [
+      `${card.set} · ${card.cardNum} ${card.character} — ${card.parallel}${serial !== 'Unnumbered' ? ` (${serial})` : ''}${card.grade ? ` [${card.grade}]` : ''}`,
+      `Estimated UK Market Value: ${fmtGBP(meta.low)} – ${fmtGBP(meta.high)} (Mid: ${fmtGBP(meta.mid)})`,
+      `Basis: ${formatBasisBadge(meta).label}${meta.sourceTitle ? ` (${meta.sourceTitle})` : ''} · Audited ${dateStr} · FX ${fxVal}`,
+      '',
+      `Valuation Rationale:`,
+      rationale
+    ];
+    if (Array.isArray(meta.comps) && meta.comps.length) {
+      lines.push('', 'Comparable References:');
+      meta.comps.forEach(comp => lines.push(`- ${comp}`));
+    }
+    return lines.join('\n');
+  }
+
+  function openValInfoModal(card) {
+    if (!card) return;
+    currentValInfoCard = card;
+    const modal = document.getElementById('val-info-modal');
+    if (!modal) return;
+
+    const meta = getCardValMeta(card);
+    const serial = getCardSerial(card);
+    const badge = formatBasisBadge(meta);
+    const dateStr = formatAuditDateShort(meta.updatedAt || (state.valuations && state.valuations.asOfDate)) || 'Base Benchmark';
+    const fxStr = state.valuations && state.valuations.fxRateUsdToGbp
+      ? `FX £${Number(state.valuations.fxRateUsdToGbp).toFixed(3)} / $1 USD`
+      : 'FX £0.763 / $1 USD';
+
+    document.getElementById('val-info-title').textContent =
+      `${card.character}${serial !== 'Unnumbered' ? ` (${serial})` : ''}`;
+    document.getElementById('val-info-subtitle').textContent =
+      `${card.set} · ${card.cardNum} · ${card.parallel}${card.grade ? ` · ${card.grade}` : ''}`;
+
+    document.getElementById('val-info-prices').innerHTML = `
+      <div class="val-info-price-box"><span>Low Est.</span><strong>${fmtGBP(meta.low)}</strong></div>
+      <div class="val-info-price-box is-mid"><span>Mid Est.</span><strong>${fmtGBP(meta.mid)}</strong></div>
+      <div class="val-info-price-box"><span>High Est.</span><strong>${fmtGBP(meta.high)}</strong></div>
+    `;
+
+    document.getElementById('val-info-meta').innerHTML = `
+      <span class="val-basis-chip ${badge.cls}">${escHtml(badge.label)}</span>
+      ${meta.sourceTitle ? `<span>${escHtml(meta.sourceTitle)}</span>` : ''}
+      <span>Audited ${escHtml(dateStr)}</span>
+      <span>${escHtml(fxStr)}</span>
+    `;
+
+    document.getElementById('val-info-rationale').textContent =
+      meta.rationale || buildFallbackRationale(card, meta);
+
+    const compsEl = document.getElementById('val-info-comps');
+    if (compsEl) {
+      if (Array.isArray(meta.comps) && meta.comps.length) {
+        compsEl.hidden = false;
+        compsEl.innerHTML = meta.comps.map(c => `<li>${escHtml(c)}</li>`).join('');
+      } else {
+        compsEl.hidden = true;
+        compsEl.innerHTML = '';
+      }
+    }
+
+    const links = buildCompSearchLinks(card);
+    const linksEl = document.getElementById('val-info-links');
+    if (linksEl) {
+      linksEl.innerHTML = `
+        <span class="comp-links-label">Verify Live:</span>
+        <a href="${escHtml(links.ebayUkUrl)}" target="_blank" rel="noopener noreferrer" class="comp-link-chip">eBay UK Sold ↗</a>
+        <a href="${escHtml(links.priceChartingUrl)}" target="_blank" rel="noopener noreferrer" class="comp-link-chip">PriceCharting ↗</a>
+        <a href="${escHtml(links.point130Url)}" target="_blank" rel="noopener noreferrer" class="comp-link-chip" title="Paste: ${escHtml(links.query)}">130point ↗</a>
+      `;
+    }
+
+    openModalDialog(modal, closeValInfoModal, document.getElementById('val-info-close-btn'));
+  }
+
+  function closeValInfoModal() {
+    currentValInfoCard = null;
+    closeModalDialog(document.getElementById('val-info-modal'));
+  }
+
+  async function copyValuationSummaryForBuyer(card) {
+    if (!card) return;
+    const text = buildValuationSummaryText(card);
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('📋 Copied valuation summary for eBay / buyer!');
+    } catch (_) {
+      showToast('Could not copy automatically — select the rationale text above to copy.');
+    }
+  }
+
+  function stopValuationPolling() {
+    valWorkflowPolling = false;
+    clearTimeout(valPollTimer);
+    valPollTimer = null;
+  }
+
+  async function dispatchValuationWorkflow(mode = 'unpriced') {
+    if (!hasGitHubEditPermissions()) {
+      openGHModal('Connect GitHub Sync to run the Market Valuation Agent.');
+      return;
+    }
+    const { owner, repo, branch, token } = state.gh;
+    const targetBranch = branch || 'main';
+    const workflowFile = 'revalue-vault.yml';
+    const actionsUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${workflowFile}`;
+
+    if (mode === 'full' && typeof confirm === 'function') {
+      const ok = confirm('Run a Full Market Re-Audit across all non-manual owned cards? This uses Gemini Search Grounding (~2–5 min) and automatically updates the live site when finished.');
+      if (!ok) return;
+    }
+
+    const unpricedBtn = document.getElementById('val-run-unpriced-btn');
+    const fullBtn = document.getElementById('val-run-full-btn');
+    const statusEl = document.getElementById('val-agent-status');
+    const setBtnsDisabled = (dis) => {
+      if (unpricedBtn) unpricedBtn.disabled = dis;
+      if (fullBtn) fullBtn.disabled = dis;
+    };
+
+    setBtnsDisabled(true);
+    if (statusEl) {
+      statusEl.className = 'upload-status val-agent-status';
+      statusEl.textContent = `⏳ Dispatching ${mode === 'full' ? 'Full Market Re-Audit' : 'Unpriced Card Valuation'} workflow on GitHub Actions...`;
+    }
+
+    const dispatchedAt = Date.now();
+    try {
+      const res = await fetch(
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${workflowFile}/dispatches`,
+        {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${token.trim()}`,
+            'Accept': 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ ref: targetBranch, inputs: { mode } })
+        }
+      );
+
+      if (res.status === 403 || res.status === 404) {
+        setBtnsDisabled(false);
+        if (statusEl) {
+          statusEl.className = 'upload-status val-agent-status err';
+          statusEl.innerHTML = `🔒 Token lacks GitHub Actions permission (HTTP ${res.status}). Update your Fine-Grained PAT to enable <strong>Actions: Read and write</strong>, or <a href="${escHtml(actionsUrl)}" target="_blank" rel="noopener noreferrer">run the workflow directly on GitHub Actions ↗</a>.`;
+        }
+        return;
+      }
+
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.message || `HTTP ${res.status}`);
+      }
+
+      valWorkflowPolling = true;
+      if (statusEl) {
+        statusEl.className = 'upload-status val-agent-status ok';
+        statusEl.innerHTML = `✅ Workflow queued! Polling live progress (<a href="${escHtml(actionsUrl)}" target="_blank" rel="noopener noreferrer">View GitHub Actions ↗</a>)...`;
+      }
+      pollValuationWorkflowRun(dispatchedAt, actionsUrl);
+    } catch (err) {
+      setBtnsDisabled(false);
+      if (statusEl) {
+        statusEl.className = 'upload-status val-agent-status err';
+        statusEl.textContent = `❌ Could not start valuation run: ${err.message}`;
+      }
+    }
+  }
+
+  function pollValuationWorkflowRun(dispatchedAt, actionsUrl) {
+    const { owner, repo, branch, token } = state.gh;
+    const targetBranch = branch || 'main';
+    const workflowFile = 'revalue-vault.yml';
+    const statusEl = document.getElementById('val-agent-status');
+    const unpricedBtn = document.getElementById('val-run-unpriced-btn');
+    const fullBtn = document.getElementById('val-run-full-btn');
+    const MAX_POLL_MS = 15 * 60 * 1000;
+
+    async function tick() {
+      if (!valWorkflowPolling) return;
+      if (Date.now() - dispatchedAt > MAX_POLL_MS) {
+        stopValuationPolling();
+        if (unpricedBtn) unpricedBtn.disabled = false;
+        if (fullBtn) fullBtn.disabled = false;
+        if (statusEl) {
+          statusEl.className = 'upload-status val-agent-status';
+          statusEl.innerHTML = `⏱️ Still running in GitHub Actions — <a href="${escHtml(actionsUrl)}" target="_blank" rel="noopener noreferrer">check progress here ↗</a> and refresh once complete.`;
+        }
+        return;
+      }
+
+      try {
+        const res = await fetch(
+          `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${workflowFile}/runs?branch=${encodeURIComponent(targetBranch)}&per_page=3`,
+          {
+            headers: {
+              'Authorization': `Bearer ${token.trim()}`,
+              'Accept': 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28'
+            },
+            cache: 'no-store'
+          }
+        );
+        if (res.ok) {
+          const data = await res.json();
+          const runs = Array.isArray(data && data.workflow_runs) ? data.workflow_runs : [];
+          const run = runs.find(r => new Date(r.created_at).getTime() >= dispatchedAt - 15000);
+          if (run) {
+            const runLink = `<a href="${escHtml(run.html_url || actionsUrl)}" target="_blank" rel="noopener noreferrer">View Log ↗</a>`;
+            if (run.status === 'completed') {
+              stopValuationPolling();
+              if (fullBtn) fullBtn.disabled = false;
+              if (unpricedBtn) unpricedBtn.disabled = false;
+              if (run.conclusion === 'success') {
+                if (statusEl) {
+                  statusEl.className = 'upload-status val-agent-status ok';
+                  statusEl.innerHTML = `🎉 Market valuations updated &amp; deployed live! Reloading latest estimates... (${runLink})`;
+                }
+                await loadRemoteValuations({ skipRender: true });
+                renderValuesTab();
+                showToast('🎉 Market valuations refreshed from live comps!');
+              } else {
+                if (statusEl) {
+                  statusEl.className = 'upload-status val-agent-status err';
+                  statusEl.innerHTML = `❌ Valuation run ended with status "${escHtml(run.conclusion || 'failed')}" (${runLink}).`;
+                }
+              }
+              return;
+            }
+            if (statusEl) {
+              const label = run.status === 'queued' ? '⏳ Queued on GitHub Actions' : '⚙️ Pricing cards with Gemini Search Grounding & deploying';
+              statusEl.className = 'upload-status val-agent-status';
+              statusEl.innerHTML = `${label}… (${runLink})`;
+            }
+          }
+        }
+      } catch (_) {}
+
+      valPollTimer = setTimeout(tick, 10000);
+    }
+
+    valPollTimer = setTimeout(tick, 5000);
   }
 
 
@@ -4692,6 +5038,27 @@
     document.getElementById('val-search').addEventListener('input', (e) => {
       onValSearch(e.target.value);
     });
+
+    // Valuation Agent Trigger & £50+ Summary Info Modal controls
+    const valRunUnpricedBtn = document.getElementById('val-run-unpriced-btn');
+    if (valRunUnpricedBtn) {
+      valRunUnpricedBtn.addEventListener('click', () => dispatchValuationWorkflow('unpriced'));
+    }
+    const valRunFullBtn = document.getElementById('val-run-full-btn');
+    if (valRunFullBtn) {
+      valRunFullBtn.addEventListener('click', () => dispatchValuationWorkflow('full'));
+    }
+    const valInfoCloseBtn = document.getElementById('val-info-close-btn');
+    if (valInfoCloseBtn) valInfoCloseBtn.addEventListener('click', closeValInfoModal);
+    const valInfoModal = document.getElementById('val-info-modal');
+    if (valInfoModal) {
+      valInfoModal.addEventListener('click', (e) => { if (e.target.id === 'val-info-modal') closeValInfoModal(); });
+    }
+    const valInfoCopyBtn = document.getElementById('val-info-copy-btn');
+    if (valInfoCopyBtn) {
+      valInfoCopyBtn.addEventListener('click', () => copyValuationSummaryForBuyer(currentValInfoCard));
+    }
+    window.addEventListener('beforeunload', stopValuationPolling);
 
     // Animations Play/Pause toggle (accessible + reduced-motion friendly)
     document.getElementById('anim-toggle-btn').addEventListener('click', () => {

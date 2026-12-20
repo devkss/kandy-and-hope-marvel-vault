@@ -1,5 +1,5 @@
 <!-- ==========================================================================
-     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.21)
+     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.22)
      [DOC §3.2] See DESIGN.md at repository root for full code-level architecture.
      Search "[DOC §" across index.html, css/styles.css, js/app.js & js/data.js.
      ========================================================================== -->
@@ -13,11 +13,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&family=JetBrains+Mono:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/styles.css?v=1.21" />
+  <link rel="stylesheet" href="css/styles.css?v=1.22" />
   <!-- [DOC §3.2 & §9.2] Deferred Script Load Order: data.js -> bios.js -> app.js (bump ?v= on release) -->
-  <script defer src="js/data.js?v=1.21"></script>
-  <script defer src="js/bios.js?v=1.21"></script>
-  <script defer src="js/app.js?v=1.21"></script>
+  <script defer src="js/data.js?v=1.22"></script>
+  <script defer src="js/bios.js?v=1.22"></script>
+  <script defer src="js/app.js?v=1.22"></script>
 </head>
 <body>
   <script>try{if(localStorage.getItem('kh_vault_theme_v1')==='dark')document.body.classList.add('dark-vault');}catch(_){}</script>
@@ -37,7 +37,7 @@
       <div class="brand-pill">
         <span class="brand-dot"></span>
         <span>Kandy &amp; Hope's Marvel Card Vault · 2026 Edition</span>
-        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.21</button>
+        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.22</button>
       </div>
       <div class="top-actions">
         <span id="photo-progress-badge" class="pill">0 / 180 Real Photos Loaded</span>
@@ -408,7 +408,7 @@
           <div class="display-header">
             <div class="display-title-group">
               <h2>💷 Estimated Market Value Breakdown (GBP)</h2>
-              <p>Audited against live PriceCharting &amp; eBay UK/US completed sales (<strong>26 Nov 2026 · £0.763 / $1 USD</strong>) including ACE 10/9 slab, Chrome Neon Etch &amp; bookend premiums.</p>
+              <p id="val-header-sub">Audited against live PriceCharting &amp; eBay UK/US completed sales including ACE 10/9 slab, Chrome Neon Etch &amp; bookend premiums.</p>
             </div>
             <div class="sort-controls">
               <span class="sort-label">Estimate:</span>
@@ -444,8 +444,24 @@
           </div>
 
           <div class="val-audit-strip">
-            <span>🔍 <strong>Valuation Audit (26 Nov 2026):</strong> Benchmarked to verified eBay &amp; PriceCharting completed sales (FX £0.7633/$1). Added custom cards from <code>custom-cards.json</code> are included live — click any row to inspect or adjust its GBP estimate.</span>
+            <span id="val-audit-text">🔍 <strong>Valuation Audit:</strong> Benchmarked to eBay UK/US &amp; PriceCharting completed sales. Added custom cards from <code>custom-cards.json</code> are included live — click any row to inspect or adjust its GBP estimate.</span>
             <span class="pill pill-gold" id="val-unpriced-pill" hidden>0 unpriced</span>
+          </div>
+
+          <!-- Owner-only On-Demand Gemini Market Valuation Trigger Bar -->
+          <div id="val-agent-bar" class="val-agent-bar gh-only-block">
+            <div class="val-agent-top">
+              <div class="val-agent-copy">
+                <strong>🤖 Automated Market Valuation Agent</strong>
+                <span>Runs automatically every quarter (Jan · Apr · Jul · Oct) via Gemini Search Grounding, or trigger on demand below:</span>
+              </div>
+              <div class="val-agent-actions">
+                <button type="button" id="val-run-unpriced-btn" class="btn btn-primary" style="padding:8px 14px;font-size:0.8rem;">⚡ Price Unpriced Cards</button>
+                <button type="button" id="val-run-full-btn" class="btn btn-soft" style="padding:8px 14px;font-size:0.8rem;">🔄 Full Market Re-Audit</button>
+                <a id="val-actions-fallback-link" href="https://github.com/devkss/kandy-and-hope-marvel-vault/actions/workflows/revalue-vault.yml" target="_blank" rel="noopener noreferrer" class="btn btn-soft" style="padding:8px 12px;font-size:0.78rem;">↗ Actions Log</a>
+              </div>
+            </div>
+            <div id="val-agent-status" class="upload-status val-agent-status" aria-live="polite"></div>
           </div>
 
           <div class="table-wrap">
@@ -831,7 +847,7 @@
       </div>
 
       <div class="about-version-row">
-        <span class="about-version-badge">Version <strong id="about-version-num">V1.21</strong></span>
+        <span class="about-version-badge">Version <strong id="about-version-num">V1.22</strong></span>
         <span class="about-meta-dot">•</span>
         <span class="about-edition-text">2026 Chrome &amp; Neon Marvel Edition</span>
       </div>
@@ -914,6 +930,29 @@
         <a href="https://sheets.new" target="_blank" rel="noopener noreferrer" class="btn btn-soft">🌐 Open New Google Sheet ↗</a>
       </div>
       <div id="export-status-msg" class="upload-status" aria-live="polite"></div>
+    </div>
+  </div>
+
+  <!-- [DOC §7.5] Modal 7: £50+ Valuation Summary & Buyer Comparison Info Popup (Values Tab Only) -->
+  <div id="val-info-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="val-info-title">
+    <div class="modal-box val-info-modal-box">
+      <button type="button" id="val-info-close-btn" class="modal-close" aria-label="Close">✕</button>
+      <div class="val-info-header">
+        <span class="pill pill-gold">📋 Informed Market Valuation Summary</span>
+        <h2 id="val-info-title" style="font-family:'Fredoka',sans-serif;font-size:1.65rem;margin:8px 0 4px;"></h2>
+        <p id="val-info-subtitle" style="margin:0;color:var(--text-muted);font-size:0.9rem;font-weight:700;"></p>
+      </div>
+      <div id="val-info-prices" class="val-info-prices"></div>
+      <div id="val-info-meta" class="val-info-meta-strip"></div>
+      <div class="val-info-rationale-card">
+        <div class="val-info-section-label">What This Estimate Is Based On</div>
+        <p id="val-info-rationale" class="val-info-rationale-text"></p>
+        <ul id="val-info-comps" class="val-info-comps" hidden></ul>
+      </div>
+      <div class="val-info-footer">
+        <button type="button" id="val-info-copy-btn" class="btn btn-primary">📋 Copy Summary for eBay / Buyer</button>
+        <div id="val-info-links" class="comp-links-row"></div>
+      </div>
     </div>
   </div>
 

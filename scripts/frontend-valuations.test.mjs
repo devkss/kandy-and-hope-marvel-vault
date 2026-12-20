@@ -135,6 +135,9 @@ function loadAppContext(opts = {}) {
     applyPendingCardStatus,
     syncCardsArray,
     isOverrideMatchingBase,
+    buildValuationSummaryText: typeof buildValuationSummaryText === 'function' ? buildValuationSummaryText : null,
+    dispatchValuationWorkflow: typeof dispatchValuationWorkflow === 'function' ? dispatchValuationWorkflow : null,
+    openValInfoModal: typeof openValInfoModal === 'function' ? openValInfoModal : null,
     getEl: (id) => document.getElementById(id),
     setPendingValReset: (v) => { if (typeof pendingValReset !== 'undefined') pendingValReset = v; }
   };`;
@@ -272,4 +275,110 @@ test('buildCompSearchLinks builds clean eBay UK Sold, PriceCharting, and 130poin
   assert.match(links.priceChartingUrl, /^https:\/\/www\.pricecharting\.com\/search-products\?q=.*&type=prices/);
   assert.match(links.point130Url, /^https:\/\/130point\.com\/sales\//);
   assert.ok(links.query.includes('Daredevil') && links.query.includes('/10'));
+});
+
+test('buildValuationSummaryText produces buyer-ready text with rationale or clean factual fallback', () => {
+  const ctx = loadAppContext();
+  assert.equal(typeof ctx.buildValuationSummaryText, 'function', 'buildValuationSummaryText must be defined in js/app.js');
+
+  const card = {
+    id: 'c-daredevil-10',
+    display: 5,
+    owner: 'Kandy',
+    set: '2026 Topps Neon Marvel',
+    cardNum: '#19',
+    character: 'Daredevil',
+    subset: 'Neon Parallel',
+    parallel: 'Black Sparkle Foil',
+    serial: '08/10',
+    printRun: 10,
+    odds: '1:625 Hobby',
+    grade: null,
+    valLow: 0,
+    valHigh: 0,
+    tags: [],
+    missing: false
+  };
+
+  ctx.state.valuations = {
+    version: 1,
+    asOfDate: '2026-12-20',
+    fxRateUsdToGbp: 0.785,
+    cards: {
+      'c-daredevil-10': {
+        low: 140,
+        high: 210,
+        basis: 'verified-comp',
+        note: 'Neon /10 comps',
+        sourceTitle: 'PriceCharting · eBay Sold',
+        rationale: 'Based on recent 2026 Neon /10 sales converted at £0.785/$1.',
+        comps: ['2026 Neon /10 Black Sparkle: $210 USD'],
+        updatedAt: Date.UTC(2026, 11, 20)
+      }
+    }
+  };
+
+  const text = ctx.buildValuationSummaryText(card);
+  assert.match(text, /Daredevil/);
+  assert.match(text, /£140/);
+  assert.match(text, /£210/);
+  assert.match(text, /£175/);
+  assert.match(text, /Based on recent 2026 Neon \/10 sales/);
+  assert.match(text, /PriceCharting/);
+});
+
+test('dispatchValuationWorkflow handles HTTP 403 missing Actions PAT permission gracefully without leaving button disabled', async () => {
+  const ctx = loadAppContext({
+    fetchImpl: async () => ({
+      ok: false,
+      status: 403,
+      json: async () => ({ message: 'Resource not accessible by personal access token' })
+    })
+  });
+  assert.equal(typeof ctx.dispatchValuationWorkflow, 'function', 'dispatchValuationWorkflow must be defined in js/app.js');
+
+  ctx.state.gh = { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'github_pat_fake', hasWrite: true };
+  await ctx.dispatchValuationWorkflow('unpriced');
+
+  const unpricedBtn = ctx.getEl('val-run-unpriced-btn');
+  const fullBtn = ctx.getEl('val-run-full-btn');
+  const statusEl = ctx.getEl('val-agent-status');
+  assert.equal(unpricedBtn.disabled, false, 'Unpriced trigger button must re-enable after 403');
+  assert.equal(fullBtn.disabled, false, 'Full trigger button must re-enable after 403');
+  assert.match(statusEl.innerHTML, /Actions: Read and write/i);
+  assert.match(statusEl.innerHTML, /revalue-vault\.yml/);
+});
+
+test('openCardModal keeps #modal-val-meta strictly hidden outside Estimated Values context', () => {
+  const ctx = loadAppContext();
+  const card = {
+    id: 'c-base-priced',
+    display: 3,
+    owner: 'Kandy',
+    set: '2026 Topps Chrome Marvel',
+    cardNum: '#199',
+    character: 'Wolverine',
+    subset: 'Base',
+    parallel: 'Gold Wave Refractor',
+    serial: '12/50',
+    printRun: 50,
+    format: 'Hobby',
+    odds: '1:120',
+    valLow: 250,
+    valHigh: 350,
+    grade: 'ACE 10 Gem Mint',
+    tags: [],
+    recommendedPath: 'assets/cards/display-3-chrome-hits/wolv_gold.jpg',
+    missing: false
+  };
+
+  ctx.state.activeTab = 'chrome';
+  ctx.openCardModal(card, false);
+  assert.equal(ctx.getEl('modal-val-meta').hidden, true);
+  assert.equal(ctx.getEl('modal-val-meta').innerHTML, '');
+
+  ctx.openCardModal(card, true);
+  assert.equal(ctx.getEl('modal-val-meta').hidden, false);
+  assert.match(ctx.getEl('modal-val-meta').innerHTML, /eBay UK Sold/);
+  assert.match(ctx.getEl('modal-val-meta').innerHTML, /Full Breakdown/);
 });

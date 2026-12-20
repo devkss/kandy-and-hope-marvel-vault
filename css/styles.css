@@ -2607,6 +2607,12 @@ body.dark-vault .bio-accordion.bio-devil-dino .bio-issue-code {
 body.gh-can-edit .gh-only {
   display: inline-flex !important;
 }
+.gh-only-block {
+  display: none !important;
+}
+body.gh-can-edit .gh-only-block {
+  display: flex !important;
+}
 
 .btn-add-inline {
   padding: 6px 13px;
@@ -3563,6 +3569,286 @@ body.dark-vault .add-validation-box.is-warn { color: #fde047; }
 
 @media (max-width: 420px) {
   .detail-list {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ==========================================================================
+   V1.22 UI UPDATES: VALUATION AGENT BAR, PROVENANCE CHIPS & £50+ INFO POPUP
+   ========================================================================== */
+.val-agent-bar {
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 16px;
+  margin-bottom: 18px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, rgba(109, 40, 217, 0.08), rgba(6, 182, 212, 0.08));
+  border: 1.5px solid rgba(139, 92, 246, 0.34);
+}
+.val-agent-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.val-agent-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+.val-agent-copy strong {
+  color: var(--text);
+  font-size: 0.88rem;
+}
+.val-agent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.val-agent-status {
+  margin-top: 0;
+  min-height: 0;
+}
+.val-agent-status:empty {
+  display: none;
+}
+.val-agent-status a {
+  color: var(--purple-text);
+  font-weight: 800;
+  text-decoration: underline;
+}
+
+.val-basis-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
+  margin-left: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  color: var(--text-muted);
+}
+.val-basis-chip.is-comp {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.4);
+  color: var(--emerald-text);
+}
+.val-basis-chip.is-tier {
+  background: rgba(139, 92, 246, 0.14);
+  border-color: rgba(139, 92, 246, 0.38);
+  color: var(--purple-text);
+}
+.val-basis-chip.is-manual {
+  background: rgba(236, 72, 153, 0.14);
+  border-color: rgba(236, 72, 153, 0.4);
+  color: var(--pink-text);
+}
+.val-basis-chip.is-est {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.42);
+  color: var(--amber-text);
+}
+
+.val-mid-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.btn-val-info {
+  border: 1.5px solid rgba(139, 92, 246, 0.4);
+  background: rgba(139, 92, 246, 0.12);
+  color: var(--purple-text);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-size: 0.68rem;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease, transform 0.16s ease;
+}
+.btn-val-info:hover {
+  background: linear-gradient(135deg, #6d28d9, #0891b2);
+  color: #ffffff;
+  border-color: transparent;
+  transform: translateY(-1px);
+}
+
+.status-studio-btns {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.status-value-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.modal-val-meta {
+  background: var(--surface-soft);
+  border: 1.5px solid rgba(16, 185, 129, 0.34);
+  border-radius: 16px;
+  padding: 11px 14px;
+  margin-bottom: 14px;
+}
+.modal-val-meta-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+.modal-val-meta-top .val-basis-chip {
+  margin-left: 0;
+}
+.modal-val-source {
+  color: var(--text);
+}
+.modal-val-note {
+  margin: 6px 0 8px;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.comp-links-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+.comp-links-label {
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.comp-link-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--surface-solid);
+  border: 1.5px solid var(--border);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 0.74rem;
+  font-weight: 700;
+  transition: border-color 0.18s ease, transform 0.16s ease;
+}
+.comp-link-chip:hover {
+  border-color: var(--pink);
+  transform: translateY(-1px);
+}
+
+/* £50+ Valuation Summary Info Modal */
+.val-info-modal-box {
+  max-width: 600px;
+}
+.val-info-header {
+  margin-bottom: 14px;
+}
+.val-info-prices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.val-info-price-box {
+  background: var(--surface-soft);
+  border: 1.5px solid var(--border);
+  border-radius: 16px;
+  padding: 10px 12px;
+  text-align: center;
+}
+.val-info-price-box.is-mid {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.14), rgba(6, 182, 212, 0.12));
+  border-color: rgba(16, 185, 129, 0.45);
+}
+.val-info-price-box span {
+  display: block;
+  font-size: 0.7rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+.val-info-price-box strong {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 1.28rem;
+  font-weight: 800;
+  color: var(--text);
+}
+.val-info-price-box.is-mid strong {
+  color: var(--emerald-text);
+}
+.val-info-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  margin-bottom: 14px;
+}
+.val-info-meta-strip .val-basis-chip {
+  margin-left: 0;
+}
+.val-info-rationale-card {
+  background: var(--surface-soft);
+  border: 1.5px solid var(--border);
+  border-radius: 18px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+.val-info-section-label {
+  font-size: 0.72rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--purple-text);
+  margin-bottom: 6px;
+}
+.val-info-rationale-text {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.58;
+  color: var(--text);
+}
+.val-info-comps {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+.val-info-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+@media (max-width: 560px) {
+  .val-info-prices {
+    grid-template-columns: 1fr;
+  }
+  .status-value-pair {
     grid-template-columns: 1fr;
   }
 }
