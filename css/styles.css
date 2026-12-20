@@ -47,22 +47,22 @@ html { scroll-behavior: smooth; }
 body {
   margin: 0;
   font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  background: var(--bg-grad);
-  background-attachment: fixed;
+  background: var(--bg);
   color: var(--text);
   min-height: 100vh;
   transition: background 0.35s ease, color 0.35s ease;
   overflow-x: hidden;
 }
 
-/* Subtle comic halftone dot texture */
+/* Fixed backdrop gradient + subtle comic halftone dot texture (avoids body background-attachment: fixed scroll repaints) */
 body::before {
   content: "";
   position: fixed;
   inset: 0;
   pointer-events: none;
-  background-image: radial-gradient(rgba(139, 92, 246, 0.08) 1.2px, transparent 1.2px);
-  background-size: 22px 22px;
+  background:
+    radial-gradient(rgba(139, 92, 246, 0.08) 1.2px, transparent 1.2px) 0 0 / 22px 22px,
+    var(--bg-grad);
   z-index: 0;
 }
 
@@ -386,13 +386,15 @@ body.dark-vault .hero-eyebrow { color: #f472b6; }
 
 /* DISPLAY SECTION HEADER */
 .display-section {
-  background: var(--surface);
+  background: rgba(255, 255, 255, 0.94);
   border: 2px solid var(--border);
   border-radius: 30px;
   padding: 24px;
   margin-bottom: 28px;
   box-shadow: var(--shadow);
-  backdrop-filter: blur(14px);
+}
+body.dark-vault .display-section {
+  background: rgba(17, 24, 45, 0.93);
 }
 
 .display-header {
@@ -1157,6 +1159,8 @@ body.dark-vault .upload-status.err { color: #f87171; }
   border: 1.5px solid var(--border);
   border-radius: 20px;
   padding: 10px;
+  content-visibility: auto;
+  contain-intrinsic-size: 190px 330px;
   transition: transform 0.2s ease, box-shadow 0.22s ease, border-color 0.22s ease;
 }
 
@@ -1180,9 +1184,11 @@ body.dark-vault .upload-status.err { color: #f87171; }
   overflow: hidden;
   background: #0b0f19;
   box-shadow: 0 10px 22px rgba(0, 0, 0, 0.28);
-  transform-style: preserve-3d;
   transition: transform 0.14s ease-out, box-shadow 0.2s ease;
   border: 2px solid rgba(255, 255, 255, 0.12);
+}
+.card-tile:hover .card-3d {
+  transform-style: preserve-3d;
 }
 
 /* Uniform-height ACE slab styling (floating badge — never pushes text down!) */
@@ -1210,11 +1216,10 @@ body.dark-vault .upload-status.err { color: #f87171; }
   font-size: 0.64rem;
   font-weight: 900;
   letter-spacing: 0.03em;
-  background: linear-gradient(135deg, rgba(15,23,42,0.92), rgba(124,58,237,0.92));
+  background: linear-gradient(135deg, rgba(15,23,42,0.95), rgba(124,58,237,0.95));
   color: #fff;
   border: 1px solid rgba(255,255,255,0.3);
   box-shadow: 0 4px 12px rgba(0,0,0,0.45);
-  backdrop-filter: blur(6px);
 }
 .ace-floating-badge .grade-num {
   background: #facc15;
@@ -1542,14 +1547,16 @@ body.dark-vault .status-pill-owned { color: #6ee7b7; }
 }
 
 .insert-accordion {
-  background: var(--surface);
+  background: rgba(255, 255, 255, 0.94);
   border: 2px solid var(--border);
   border-radius: 22px;
   margin-bottom: 12px;
   box-shadow: var(--shadow);
-  backdrop-filter: blur(12px);
   overflow: hidden;
   transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+body.dark-vault .insert-accordion {
+  background: rgba(17, 24, 45, 0.93);
 }
 .insert-accordion.has-owned {
   border-color: rgba(139, 92, 246, 0.36);
@@ -1831,6 +1838,8 @@ body.dark-vault .col-active-val {
 
 .val-rank-table tbody tr {
   cursor: pointer;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 74px;
   transition: background 0.15s ease;
 }
 .val-rank-table tbody tr:hover {
@@ -2300,14 +2309,16 @@ body.dark-vault .about-version-badge strong {
    V1.9 UI UPDATES: COLLAPSIBLE CHARACTER DOSSIERS (MOON GIRL & DEVIL DINOSAUR)
    ========================================================================== */
 .bio-accordion {
-  background: var(--surface);
+  background: rgba(255, 255, 255, 0.94);
   border: 2px solid var(--border);
   border-radius: 26px;
   margin-bottom: 16px;
   box-shadow: var(--shadow);
-  backdrop-filter: blur(14px);
   overflow: hidden;
   transition: border-color 0.22s ease, box-shadow 0.22s ease;
+}
+body.dark-vault .bio-accordion {
+  background: rgba(17, 24, 45, 0.93);
 }
 
 .bio-accordion.bio-moon-girl {
@@ -3589,3 +3600,102 @@ body.dark-vault .add-validation-box.is-error { color: #fca5a5; }
 }
 .val-audit-strip strong { color: var(--text); }
 .val-audit-strip [hidden] { display: none !important; }
+
+/* ==========================================================================
+   V1.20 UI UPDATES: PAGINATION, INSERT FILTER, BATCH ENTRY & WAYFINDING
+   ========================================================================== */
+.load-more-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-top: 18px;
+  padding: 14px 18px;
+  border-radius: 18px;
+  background: var(--surface-soft);
+  border: 1.5px solid var(--border);
+}
+.load-more-info {
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.load-more-info strong { color: var(--text); }
+.load-more-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.insert-search-input {
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border);
+  background: var(--surface-solid);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  min-width: 210px;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+.insert-search-input:focus {
+  outline: none;
+  border-color: var(--purple);
+  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.18);
+}
+
+.btn-jump-inserts,
+.btn-toggle-base {
+  padding: 6px 12px;
+  font-size: 0.78rem;
+}
+
+.add-keep-opt {
+  margin-bottom: 10px;
+  font-size: 0.8rem;
+}
+
+.back-to-top-btn {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 60;
+  padding: 10px 16px;
+  border-radius: 999px;
+  border: 1.5px solid var(--border);
+  background: linear-gradient(135deg, var(--pink), var(--purple));
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 10px 26px rgba(124, 58, 237, 0.35);
+  opacity: 0;
+  transform: translateY(14px);
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+}
+.back-to-top-btn.visible {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+.back-to-top-btn:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 14px 30px rgba(236, 72, 153, 0.45);
+}
+
+@media (max-width: 640px) {
+  .insert-search-input {
+    width: 100%;
+    min-width: 0;
+  }
+  .back-to-top-btn {
+    right: 14px;
+    bottom: 14px;
+    padding: 9px 13px;
+    font-size: 0.8rem;
+  }
+}

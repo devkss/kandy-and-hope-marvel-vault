@@ -1,6 +1,6 @@
 # Kandy & Hope's Marvel Card Vault — Code-Level Project Design Document
 
-**Current Version:** `V1.19`  
+**Current Version:** `V1.20`  
 **Audience:** Junior Developers & Maintainers  
 **Hosting:** Cloudflare Workers Static Assets (`marvel.biddyboo.co.uk`, auto-deployed via GitHub Actions) + GitHub Pages mirror (Zero-Build Static SPA)  
 **Cross-Reference Convention:** Every code file (`index.html`, `css/styles.css`, `js/app.js`, `js/data.js`, `js/bios.js`) contains inline **`[DOC §X.Y]`** comment tags that map directly to the sections in this document. Press `Ctrl+Shift+F` in VS Code and search `[DOC §` to jump straight between documentation and code.

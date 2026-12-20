@@ -1,5 +1,5 @@
 <!-- ==========================================================================
-     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.19)
+     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.20)
      [DOC §3.2] See DESIGN.md at repository root for full code-level architecture.
      Search "[DOC §" across index.html, css/styles.css, js/app.js & js/data.js.
      ========================================================================== -->
@@ -13,13 +13,14 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&family=JetBrains+Mono:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/styles.css?v=1.19" />
+  <link rel="stylesheet" href="css/styles.css?v=1.20" />
   <!-- [DOC §3.2 & §9.2] Deferred Script Load Order: data.js -> bios.js -> app.js (bump ?v= on release) -->
-  <script defer src="js/data.js?v=1.19"></script>
-  <script defer src="js/bios.js?v=1.19"></script>
-  <script defer src="js/app.js?v=1.19"></script>
+  <script defer src="js/data.js?v=1.20"></script>
+  <script defer src="js/bios.js?v=1.20"></script>
+  <script defer src="js/app.js?v=1.20"></script>
 </head>
 <body>
+  <script>try{if(localStorage.getItem('kh_vault_theme_v1')==='dark')document.body.classList.add('dark-vault');}catch(_){}</script>
   <canvas id="confetti-canvas"></canvas>
   <div id="toast" class="toast"></div>
 
@@ -36,7 +37,7 @@
       <div class="brand-pill">
         <span class="brand-dot"></span>
         <span>Kandy &amp; Hope's Marvel Card Vault · 2026 Edition</span>
-        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.19</button>
+        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.20</button>
       </div>
       <div class="top-actions">
         <span id="photo-progress-badge" class="pill">0 / 180 Real Photos Loaded</span>
@@ -277,7 +278,7 @@
               <option value="all">All Sections</option>
               <option value="1">Hope: Moon Girl Chrome Rainbow</option>
               <option value="2">Hope: Devil Dinosaur Chrome Rainbow</option>
-              <option value="6">Hope: Neon/Sapphire Others (6)</option>
+              <option value="6" id="f-display-hope-other">Hope: Neon/Sapphire Others</option>
               <option value="3">Kandy: Chrome Base (Numbered Only)</option>
               <option value="chrome-inserts">Kandy: Chrome Insert Sets (29 Sets)</option>
               <option value="5">Kandy: Neon Base (Numbered Only)</option>
@@ -299,13 +300,14 @@
           </div>
 
           <div class="quick-tags">
-            <button class="qtag active" data-qtag="all">✨ All Owned Cards</button>
-            <button class="qtag" data-qtag="missing">🔍 Missing Checklist Cards</button>
-            <button class="qtag" data-qtag="ace">💎 ACE Graded Slabs (13)</button>
-            <button class="qtag" data-qtag="low10">🔥 /5 &amp; /10 Ultra Rares</button>
-            <button class="qtag" data-qtag="auto">✍️ Autographs (8)</button>
-            <button class="qtag" data-qtag="casehit">⚡ Case Hits</button>
-            <button class="qtag" data-qtag="special">👑 Alpha #1 &amp; Bookends</button>
+            <button type="button" class="qtag active" data-qtag="all">✨ All Owned Cards</button>
+            <button type="button" class="qtag" data-qtag="missing">🔍 Missing Checklist Cards</button>
+            <button type="button" class="qtag" data-qtag="ace" id="qtag-ace">💎 Graded Slabs</button>
+            <button type="button" class="qtag" data-qtag="low10">🔥 /5 &amp; /10 Ultra Rares</button>
+            <button type="button" class="qtag" data-qtag="auto" id="qtag-auto">✍️ Autographs</button>
+            <button type="button" class="qtag" data-qtag="casehit">⚡ Case Hits</button>
+            <button type="button" class="qtag" data-qtag="special">👑 Alpha #1 &amp; Bookends</button>
+            <button type="button" class="qtag" data-qtag="needs-photo" id="qtag-needs-photo">📷 Needs Photo</button>
           </div>
 
           <div id="explorer-grid" class="cards-grid"></div>
@@ -781,8 +783,14 @@
           <div id="add-resolved-meta" class="add-resolved-meta" hidden></div>
           <div id="add-validation-box" class="add-validation-box" hidden></div>
 
+          <label class="staged-opt-label add-keep-opt">
+            <input type="checkbox" id="add-keep-details" />
+            Keep Parallel, Grade &amp; Artist when using Save &amp; Add Another (Set &amp; Sub-Section always stay!)
+          </label>
+
           <div class="add-save-bar">
             <button type="button" id="add-save-gh-btn" class="btn btn-success">☁️ Add Card &amp; Save to GitHub</button>
+            <button type="button" id="add-save-another-btn" class="btn btn-primary" title="Save to GitHub and stay open for fast batch entry (or press Enter)">➕ Save &amp; Add Another</button>
             <button type="button" id="add-save-local-btn" class="btn btn-soft">💾 Add Card Locally</button>
           </div>
           <div id="add-card-status" class="upload-status"></div>
@@ -812,7 +820,7 @@
       </div>
 
       <div class="about-version-row">
-        <span class="about-version-badge">Version <strong id="about-version-num">V1.19</strong></span>
+        <span class="about-version-badge">Version <strong id="about-version-num">V1.20</strong></span>
         <span class="about-meta-dot">•</span>
         <span class="about-edition-text">2026 Chrome &amp; Neon Marvel Edition</span>
       </div>
@@ -896,5 +904,7 @@
       <div id="export-status-msg" class="upload-status"></div>
     </div>
   </div>
+
+  <button type="button" id="back-to-top-btn" class="back-to-top-btn" aria-label="Back to top" title="Back to top">↑ Top</button>
 </body>
 </html>

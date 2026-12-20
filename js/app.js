@@ -1,20 +1,26 @@
 // ============================================================================
-// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.19)
+// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.20)
 // [DOC §2.1] Wrapped in an IIFE to keep global scope clean (zero dependencies).
 // See DESIGN.md at repository root — match any "[DOC §X.Y]" tag directly.
 // ============================================================================
 (function () {
-  const APP_VERSION = 'V1.19';
+  const APP_VERSION = 'V1.20';
   const ANIM_PREF_KEY = 'kh_vault_anim_paused_v1';
+  const THEME_PREF_KEY = 'kh_vault_theme_v1';
+  const VALID_TABS = new Set(['hope', 'chrome', 'neon', 'sapphire', 'explorer', 'sets', 'values']);
   const DISPLAY_STICKERS = {
     1: { src: 'assets/stickers/moon-girl-topps.png', alt: 'Moon Girl Topps comic sticker', cls: 'sticker-tall' },
     2: { src: 'assets/stickers/devil-dinosaur.png', alt: 'Devil Dinosaur sticker', cls: 'sticker-wide' },
     6: { src: 'assets/stickers/mg-dd-duo.png', alt: 'Moon Girl and Devil Dinosaur die-cut sticker', cls: 'sticker-duo' }
   };
   const BASE_CARDS = window.VAULT_CARDS || [];
+  const BASE_CARDS_BY_ID = new Map(BASE_CARDS.map(c => [c.id, c]));
   let CARDS = [...BASE_CARDS];
+  let CARDS_BY_ID = new Map();
+  let CARDS_BY_DISPLAY = new Map();
   const BIOS = window.VAULT_CHARACTER_BIOS || {};
   const DISPLAYS = window.VAULT_DISPLAYS || [];
+  const DISPLAYS_BY_ID = new Map(DISPLAYS.map(d => [d.id, d]));
   const SETS = window.VAULT_SETS || [];
   const ODDS = window.VAULT_ODDS || [];
   const CHASES = window.VAULT_CHASES || [];
@@ -234,11 +240,70 @@
       if (staleIds.length > 0) {
         staleIds.forEach(id => { deleteLocalPhotoBlob(id); });
       }
+      await refreshPendingLocalPhotosCount();
       if (hydrated > 0 && !opts.skipRender) {
         renderActiveTab();
         updatePhotoCounter();
       }
     } catch (_) {}
+  }
+
+  async function getPendingLocalPhotoEntries() {
+    try {
+      const db = await openLocalPhotoDB();
+      if (!db) return [];
+      const entries = await new Promise((resolve) => {
+        const out = [];
+        const tx = db.transaction(LOCAL_PHOTO_STORE, 'readonly');
+        const curReq = tx.objectStore(LOCAL_PHOTO_STORE).openCursor();
+        curReq.onsuccess = (e) => {
+          const cursor = e.target.result;
+          if (cursor) {
+            out.push([cursor.key, cursor.value]);
+            cursor.continue();
+          } else {
+            resolve(out);
+          }
+        };
+        curReq.onerror = () => resolve(out);
+      });
+      const pending = [];
+      entries.forEach(([cardId, rawVal]) => {
+        if (!CARDS_BY_ID.has(cardId)) return;
+        const isStructured = rawVal && !(rawVal instanceof Blob) && rawVal.blob instanceof Blob;
+        const blob = isStructured ? rawVal.blob : (rawVal instanceof Blob ? rawVal : null);
+        const syncedAt = isStructured ? rawVal.syncedAt : null;
+        if (blob && !syncedAt) {
+          pending.push({ cardId, blob, card: CARDS_BY_ID.get(cardId) });
+        }
+      });
+      return pending;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  async function refreshPendingLocalPhotosCount() {
+    const pending = await getPendingLocalPhotoEntries();
+    state.pendingLocalPhotosCount = pending.length;
+    return pending.length;
+  }
+
+  function loadInitialActiveTab() {
+    const rawHash = (window.location.hash || '').replace(/^#/, '').trim().toLowerCase();
+    return VALID_TABS.has(rawHash) ? rawHash : 'hope';
+  }
+
+  function debounce(fn, delayMs = 150) {
+    let timer = null;
+    return (...args) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => fn(...args), delayMs);
+    };
+  }
+
+  function getThumbRepoPath(card) {
+    return `assets/thumbs/${card.folder}/${card.baseFilename}.webp`;
   }
 
   // Default section status filters:
@@ -261,23 +326,26 @@
   // [DOC §5.1] Single Global In-Memory Application State
   const state = {
     animationsPaused: loadInitialAnimPaused(),
-    activeTab: 'hope',
+    activeTab: loadInitialActiveTab(),
     valMode: 'mid',           // 'low' | 'mid' | 'high' (used exclusively on Estimated Values tab)
     valOwnerFilter: 'all',    // 'all' (Together - default) | 'Kandy' | 'Hope'
     valSearch: '',
     sectionSort: {},          // displayId -> 'rarity' | 'name' (Hope always locked to 'rarity')
     sectionStatusFilter: defaultStatusFilters,
+    collapsedBaseDisplays: {},// displayId -> true/false (D3, D5, D7 optional collapse)
     expandedInserts: {},      // displayId -> true/false (all collapsed by default)
     expandedBios: {},         // bioKey -> true/false (both collapsed by default)
     chromeInsertFilter: 'all',// 'all' | 'with-owned'
     neonInsertFilter: 'all',  // 'all' | 'with-owned'
     sapphireInsertFilter: 'all', // 'all' | 'with-owned'
+    insertSearch: { chromeInsertFilter: '', neonInsertFilter: '', sapphireInsertFilter: '' },
     statusOverrides: loadLocalStatusOverrides(),
     remoteStatusOverrides: {},
     remoteStatusLoaded: false,
     customStore: loadLocalCustomStore(),
     remoteCustomStore: { cards: [], deletedIds: [] },
     remoteCustomLoaded: false,
+    pendingLocalPhotosCount: 0,
     sessionPhotos: {},
     realPhotoLoaded: {},
     recentUploads: loadRecentUploads(),
@@ -300,6 +368,17 @@
       ? state.customStore.cards
       : [];
     CARDS = [...BASE_CARDS, ...customList];
+    CARDS_BY_ID = new Map();
+    CARDS_BY_DISPLAY = new Map();
+    CARDS.forEach(c => {
+      CARDS_BY_ID.set(c.id, c);
+      let arr = CARDS_BY_DISPLAY.get(c.display);
+      if (!arr) {
+        arr = [];
+        CARDS_BY_DISPLAY.set(c.display, arr);
+      }
+      arr.push(c);
+    });
   }
   syncCardsArray();
 
@@ -346,7 +425,7 @@
 
   // Check whether an override entry matches a card's base definition in data.js
   function isOverrideMatchingBase(cardId, ov) {
-    const base = BASE_CARDS.find(c => c.id === cardId);
+    const base = BASE_CARDS_BY_ID.get(cardId);
     if (!base || !ov) return false;
     const baseMissing = Boolean(base.missing);
     const ovMissing = typeof ov.missing === 'boolean' ? ov.missing : baseMissing;
@@ -382,31 +461,36 @@
       allIds.forEach(id => {
         const loc = state.statusOverrides[id];
         const rem = state.remoteStatusOverrides[id];
-        const base = BASE_CARDS.find(c => c.id === id);
-        const locMissing = loc && typeof loc.missing === 'boolean' ? loc.missing : (base ? Boolean(base.missing) : false);
-        const remMissing = rem && typeof rem.missing === 'boolean' ? rem.missing : (base ? Boolean(base.missing) : false);
-        const locSerial = (loc && loc.serial) || (base ? base.serial : '');
-        const remSerial = (rem && rem.serial) || (base ? base.serial : '');
-        if (locMissing !== remMissing || (!locMissing && locSerial !== remSerial)) {
-          driftItems.push(base ? `${base.character} (${base.parallel})` : id);
+        const card = CARDS_BY_ID.get(id) || BASE_CARDS_BY_ID.get(id);
+        const locMissing = loc && typeof loc.missing === 'boolean' ? loc.missing : (card ? Boolean(card.missing) : false);
+        const remMissing = rem && typeof rem.missing === 'boolean' ? rem.missing : (card ? Boolean(card.missing) : false);
+        const locSerial = (loc && loc.serial) || (card ? card.serial : '');
+        const remSerial = (rem && rem.serial) || (card ? card.serial : '');
+        const locLow = (loc && typeof loc.valLow === 'number') ? loc.valLow : (card ? (card.valLow || 0) : 0);
+        const remLow = (rem && typeof rem.valLow === 'number') ? rem.valLow : (card ? (card.valLow || 0) : 0);
+        const locHigh = (loc && typeof loc.valHigh === 'number') ? loc.valHigh : (card ? (card.valHigh || 0) : 0);
+        const remHigh = (rem && typeof rem.valHigh === 'number') ? rem.valHigh : (card ? (card.valHigh || 0) : 0);
+        if (locMissing !== remMissing || (!locMissing && (locSerial !== remSerial || locLow !== remLow || locHigh !== remHigh))) {
+          driftItems.push(card ? `${card.character} (${card.parallel})` : id);
         }
       });
     }
     if (state.remoteCustomLoaded) {
-      const locIds = new Set((state.customStore.cards || []).map(c => c.id));
-      const remIds = new Set((state.remoteCustomStore.cards || []).map(c => c.id));
-      locIds.forEach(id => {
-        if (!remIds.has(id)) {
-          const c = (state.customStore.cards || []).find(x => x.id === id);
+      const locMap = new Map((state.customStore.cards || []).map(c => [c.id, c]));
+      const remMap = new Map((state.remoteCustomStore.cards || []).map(c => [c.id, c]));
+      locMap.forEach((c, id) => {
+        if (!remMap.has(id)) {
           driftItems.push(c ? `Added: ${c.character} (${c.cardNum})` : id);
         }
       });
-      remIds.forEach(id => {
-        if (!locIds.has(id)) {
-          const c = (state.remoteCustomStore.cards || []).find(x => x.id === id);
+      remMap.forEach((c, id) => {
+        if (!locMap.has(id)) {
           driftItems.push(c ? `Removed: ${c.character} (${c.cardNum})` : id);
         }
       });
+    }
+    if (state.pendingLocalPhotosCount > 0) {
+      driftItems.push(`${state.pendingLocalPhotosCount} queued local photo${state.pendingLocalPhotosCount === 1 ? '' : 's'}`);
     }
     return driftItems;
   }
@@ -664,15 +748,15 @@
     showToast._timer = setTimeout(() => t.classList.remove('show'), 3000);
   }
 
-  // Convert any image Blob/File into an optimised crisp web JPEG
-  // [DOC §6.3] Client-Side Canvas JPEG Optimiser & UTF-8 Base64 Encoder
-  function processImageBlob(blob, optimise = true) {
+  // Convert any image Blob/File into an optimised crisp web JPEG (or 400px WebP grid thumbnail)
+  // [DOC §6.3] Client-Side Canvas Image Optimiser & UTF-8 Base64 Encoder
+  function processImageBlob(blob, optimise = true, opts = {}) {
     return new Promise((resolve, reject) => {
       const url = URL.createObjectURL(blob);
       const img = new Image();
       img.onload = () => {
         try {
-          const maxDim = optimise ? 1000 : 1600;
+          const maxDim = opts.maxDim || (optimise ? 1000 : 1600);
           let w = img.naturalWidth || img.width;
           let h = img.naturalHeight || img.height;
           if (Math.max(w, h) > maxDim) {
@@ -687,19 +771,20 @@
           ctx.fillStyle = '#0f172a';
           ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
-          const quality = optimise ? 0.82 : 0.90;
+          const mimeType = opts.mimeType || 'image/jpeg';
+          const quality = typeof opts.quality === 'number' ? opts.quality : (optimise ? 0.82 : 0.90);
           canvas.toBlob((outBlob) => {
             URL.revokeObjectURL(url);
-            if (!outBlob) return reject(new Error('Could not encode JPEG'));
+            if (!outBlob) return reject(new Error('Could not encode image'));
             const reader = new FileReader();
             reader.onloadend = () => {
               const dataUrl = reader.result;
               const base64 = String(dataUrl).split(',')[1];
-              resolve({ blob: outBlob, base64, width: w, height: h });
+              resolve({ blob: outBlob, base64, width: w, height: h, mimeType: outBlob.type });
             };
             reader.onerror = () => reject(new Error('Could not read encoded image'));
             reader.readAsDataURL(outBlob);
-          }, 'image/jpeg', quality);
+          }, mimeType, quality);
         } catch (err) {
           URL.revokeObjectURL(url);
           reject(err);
@@ -711,6 +796,19 @@
       };
       img.src = url;
     });
+  }
+
+  async function uploadCardThumbToGitHub(card, sourceBlob, commitMessage) {
+    try {
+      const thumb = await processImageBlob(sourceBlob, true, { maxDim: 400, quality: 0.78, mimeType: 'image/webp' });
+      if (!thumb || thumb.mimeType !== 'image/webp') return;
+      const thumbPath = getThumbRepoPath(card);
+      await uploadToGitHub(thumbPath, thumb.base64, commitMessage);
+      markRecentUpload(thumbPath);
+      state.recentUploads = loadRecentUploads();
+    } catch (_) {
+      // Non-fatal: grid tiles automatically fall back to the full .jpg if thumbnail upload is skipped
+    }
   }
 
   function utf8ToBase64(str) {
@@ -1219,6 +1317,30 @@
 
     const sapphireTabBtn = document.getElementById('tab-btn-sapphire');
     if (sapphireTabBtn) sapphireTabBtn.textContent = `💎 Kandy's Sapphire Vault (${kandySapphireOwned.length})`;
+
+    const autoCount = ownedCards.filter(c => c.tags.includes('Autograph')).length;
+    const hopeOtherCount = hopeOwned.filter(c => c.display === 6).length;
+    const needsPhotoCount = ownedCards.filter(c => isCardNeedingPhoto(c)).length;
+
+    const qtagAce = document.getElementById('qtag-ace');
+    if (qtagAce) qtagAce.textContent = `💎 Graded Slabs (${totalSlabs})`;
+    const qtagAuto = document.getElementById('qtag-auto');
+    if (qtagAuto) qtagAuto.textContent = `✍️ Autographs (${autoCount})`;
+    const qtagNeedsPhoto = document.getElementById('qtag-needs-photo');
+    if (qtagNeedsPhoto) {
+      qtagNeedsPhoto.textContent = needsPhotoCount > 0 ? `📷 Needs Photo (${needsPhotoCount})` : '📷 Needs Photo';
+    }
+    const hopeOtherOpt = document.getElementById('f-display-hope-other');
+    if (hopeOtherOpt) hopeOtherOpt.textContent = `Hope: Neon/Sapphire Others (${hopeOtherCount})`;
+  }
+
+  function isCardNeedingPhoto(card) {
+    if (!card || isCardMissing(card)) return false;
+    if (state.sessionPhotos[card.id] || state.realPhotoLoaded[card.id] === true) return false;
+    if (state.realPhotoLoaded[card.id] === false) return true;
+    if (card.hasPhoto === false) return true;
+    const ov = getCardOverride(card);
+    return Boolean(ov && ov.needsPhoto);
   }
 
   function escHtml(str) {
@@ -1264,15 +1386,16 @@
   }
 
   // Smart Image Resolver per Card
-  // [DOC §6.3] Smart Card Image Loader (Session/IDB -> .jpg + negative cache -> SVG fallback; eliminates 4x 404 waterfall)
+  // [DOC §6.3] Dual-Tier Smart Image Loader (Session/IDB -> 400px WebP thumb [grid] -> 1000px .jpg [modal/fallback] -> SVG)
   const failedCardImageUrls = new Set();
   let photoCounterTimer = null;
 
   function clearFailedImageCacheForCard(card) {
     if (!card) return;
-    const base = `assets/cards/${card.folder}/${card.baseFilename}.jpg`;
+    const jpgBase = `assets/cards/${card.folder}/${card.baseFilename}.jpg`;
+    const thumbBase = getThumbRepoPath(card);
     for (const url of [...failedCardImageUrls]) {
-      if (url === base || url.startsWith(`${base}?`)) {
+      if (url === jpgBase || url.startsWith(`${jpgBase}?`) || url === thumbBase || url.startsWith(`${thumbBase}?`)) {
         failedCardImageUrls.delete(url);
       }
     }
@@ -1286,7 +1409,7 @@
     }, 120);
   }
 
-  function attachSmartImage(imgEl, card, tileEl) {
+  function attachSmartImage(imgEl, card, tileEl, useThumb = false) {
     if (state.sessionPhotos[card.id]) {
       imgEl.onload = null;
       imgEl.onerror = null;
@@ -1296,38 +1419,56 @@
       return;
     }
     const base = `assets/cards/${card.folder}/${card.baseFilename}`;
-    const ts = state.recentUploads[card.recommendedPath];
-    const qs = ts ? `?v=${ts}` : '';
-    const jpgUrl = `${base}.jpg${qs}`;
+    const jpgTs = state.recentUploads[card.recommendedPath];
+    const jpgUrl = `${base}.jpg${jpgTs ? `?v=${jpgTs}` : ''}`;
+    const thumbRepoPath = getThumbRepoPath(card);
+    const thumbTs = state.recentUploads[thumbRepoPath] || jpgTs;
+    const thumbUrl = useThumb ? `${thumbRepoPath}${thumbTs ? `?v=${thumbTs}` : ''}` : null;
     const fallbackUrl = isCardMissing(card)
       ? 'assets/cards/missing-card-icon.svg'
       : generateCustomCardSvgUri(card);
 
-    if (failedCardImageUrls.has(jpgUrl)) {
-      imgEl.onload = null;
-      imgEl.onerror = null;
-      imgEl.src = fallbackUrl;
-      state.realPhotoLoaded[card.id] = false;
-      if (tileEl) tileEl.classList.remove('has-real-photo');
-      return;
-    }
-
-    imgEl.onload = () => {
-      state.realPhotoLoaded[card.id] = true;
-      if (tileEl) tileEl.classList.add('has-real-photo');
-      schedulePhotoCounterUpdate();
-    };
-    imgEl.onerror = () => {
-      failedCardImageUrls.add(jpgUrl);
-      imgEl.onload = () => {
+    const tryJpg = () => {
+      if (failedCardImageUrls.has(jpgUrl)) {
+        imgEl.onload = null;
+        imgEl.onerror = null;
+        imgEl.src = fallbackUrl;
         state.realPhotoLoaded[card.id] = false;
         if (tileEl) tileEl.classList.remove('has-real-photo');
+        return;
+      }
+      imgEl.onload = () => {
+        state.realPhotoLoaded[card.id] = true;
+        if (tileEl) tileEl.classList.add('has-real-photo');
         schedulePhotoCounterUpdate();
       };
-      imgEl.onerror = null;
-      imgEl.src = fallbackUrl;
+      imgEl.onerror = () => {
+        failedCardImageUrls.add(jpgUrl);
+        imgEl.onload = () => {
+          state.realPhotoLoaded[card.id] = false;
+          if (tileEl) tileEl.classList.remove('has-real-photo');
+          schedulePhotoCounterUpdate();
+        };
+        imgEl.onerror = null;
+        imgEl.src = fallbackUrl;
+      };
+      imgEl.src = jpgUrl;
     };
-    imgEl.src = jpgUrl;
+
+    if (thumbUrl && !failedCardImageUrls.has(thumbUrl)) {
+      imgEl.onload = () => {
+        state.realPhotoLoaded[card.id] = true;
+        if (tileEl) tileEl.classList.add('has-real-photo');
+        schedulePhotoCounterUpdate();
+      };
+      imgEl.onerror = () => {
+        failedCardImageUrls.add(thumbUrl);
+        tryJpg();
+      };
+      imgEl.src = thumbUrl;
+      return;
+    }
+    tryJpg();
   }
 
   function updatePhotoCounter() {
@@ -1348,6 +1489,9 @@
       (card.orientation === 'landscape' ? ' landscape' : '') +
       (missing ? ' is-missing' : '');
     tile.dataset.cardId = card.id;
+    tile.tabIndex = 0;
+    tile.setAttribute('role', 'button');
+    tile.setAttribute('aria-label', `${card.character} — ${card.parallel} (${card.cardNum || card.slot})`);
 
     const gradeInfo = !missing ? parseGrade(card.grade) : null;
     const isSlab = Boolean(gradeInfo);
@@ -1403,27 +1547,135 @@
     `;
 
     const imgEl = tile.querySelector('img');
-    attachSmartImage(imgEl, card, tile);
-
-    // 3D Tilt interaction
-    const card3d = tile.querySelector('.card-3d');
-    const glare = tile.querySelector('.holo-glare');
-    tile.addEventListener('mousemove', (e) => {
-      const rect = card3d.getBoundingClientRect();
-      const x = (e.clientX - rect.left) / rect.width;
-      const y = (e.clientY - rect.top) / rect.height;
-      const rotY = (x - 0.5) * 18;
-      const rotX = (0.5 - y) * 18;
-      card3d.style.transform = `rotateX(${rotX}deg) rotateY(${rotY}deg) scale(1.03)`;
-      glare.style.setProperty('--mx', `${Math.round(x * 100)}%`);
-      glare.style.setProperty('--my', `${Math.round(y * 100)}%`);
-    });
-    tile.addEventListener('mouseleave', () => {
-      card3d.style.transform = 'rotateX(0deg) rotateY(0deg) scale(1)';
-    });
-
-    tile.addEventListener('click', () => openCardModal(card, false));
+    attachSmartImage(imgEl, card, tile, true);
     return tile;
+  }
+
+  // Reusable progressive chunk renderer (keeps initial DOM & paint instant even at 1,000+ cards)
+  function renderChunkedCards(gridEl, cards, chunkSize = 60, barHostEl = null) {
+    gridEl.innerHTML = '';
+    const host = barHostEl || gridEl.parentNode;
+    if (host) {
+      host.querySelectorAll(':scope > .load-more-bar').forEach(el => el.remove());
+    }
+    let shown = 0;
+
+    function appendNext(count) {
+      const frag = document.createDocumentFragment();
+      const slice = cards.slice(shown, shown + count);
+      slice.forEach(c => frag.appendChild(createCardTile(c)));
+      gridEl.appendChild(frag);
+      shown += slice.length;
+      updateBar();
+    }
+
+    let barEl = null;
+    function updateBar() {
+      if (shown >= cards.length) {
+        if (barEl) barEl.remove();
+        barEl = null;
+        return;
+      }
+      if (!barEl) {
+        barEl = document.createElement('div');
+        barEl.className = 'load-more-bar';
+        if (gridEl.nextSibling) gridEl.parentNode.insertBefore(barEl, gridEl.nextSibling);
+        else gridEl.parentNode.appendChild(barEl);
+      }
+      const remaining = cards.length - shown;
+      const nextStep = Math.min(chunkSize, remaining);
+      barEl.innerHTML = `
+        <span class="load-more-info">Showing <strong>${shown}</strong> of <strong>${cards.length}</strong> cards</span>
+        <div class="load-more-actions">
+          <button type="button" class="btn btn-primary" data-load-next>➕ Load ${nextStep} More</button>
+          ${remaining > chunkSize ? `<button type="button" class="btn btn-soft" data-load-all>Show All (${remaining} remaining)</button>` : ''}
+        </div>
+      `;
+      barEl.querySelector('[data-load-next]').addEventListener('click', () => appendNext(chunkSize));
+      const allBtn = barEl.querySelector('[data-load-all]');
+      if (allBtn) allBtn.addEventListener('click', () => appendNext(cards.length - shown));
+    }
+
+    appendNext(chunkSize);
+  }
+
+  // Single delegated handler on <main> for all card tiles (replaces thousands of per-tile listeners!)
+  function setupDelegatedCardInteractions() {
+    const mainEl = document.querySelector('main');
+    if (!mainEl) return;
+
+    mainEl.addEventListener('click', (e) => {
+      const tile = e.target.closest('.card-tile');
+      if (!tile || !tile.dataset.cardId) return;
+      const card = CARDS_BY_ID.get(tile.dataset.cardId);
+      if (card) openCardModal(card, false);
+    });
+
+    mainEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      const tile = e.target.closest('.card-tile');
+      if (!tile || !tile.dataset.cardId) return;
+      e.preventDefault();
+      const card = CARDS_BY_ID.get(tile.dataset.cardId);
+      if (card) openCardModal(card, false);
+    });
+
+    const canHover = window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    if (!canHover) return;
+
+    let activeTile = null;
+    let activeCard3d = null;
+    let activeGlare = null;
+    let pendingTiltEvent = null;
+    let tiltRafId = 0;
+
+    function resetActiveTilt() {
+      if (activeCard3d) {
+        activeCard3d.style.transform = '';
+      }
+      activeTile = null;
+      activeCard3d = null;
+      activeGlare = null;
+    }
+
+    mainEl.addEventListener('pointermove', (e) => {
+      if (state.animationsPaused) return;
+      const tile = e.target.closest('.card-tile');
+      if (!tile) {
+        if (activeTile) resetActiveTilt();
+        return;
+      }
+      if (tile !== activeTile) {
+        if (activeTile) resetActiveTilt();
+        activeTile = tile;
+        activeCard3d = tile.querySelector('.card-3d');
+        activeGlare = tile.querySelector('.holo-glare');
+      }
+      pendingTiltEvent = { clientX: e.clientX, clientY: e.clientY };
+      if (!tiltRafId) {
+        tiltRafId = requestAnimationFrame(() => {
+          tiltRafId = 0;
+          if (!activeCard3d || !pendingTiltEvent) return;
+          const rect = activeCard3d.getBoundingClientRect();
+          if (!rect.width || !rect.height) return;
+          const x = (pendingTiltEvent.clientX - rect.left) / rect.width;
+          const y = (pendingTiltEvent.clientY - rect.top) / rect.height;
+          const rotY = (x - 0.5) * 18;
+          const rotX = (0.5 - y) * 18;
+          activeCard3d.style.transform = `rotateX(${rotX}deg) rotateY(${rotY}deg) scale(1.03)`;
+          if (activeGlare) {
+            activeGlare.style.setProperty('--mx', `${Math.round(x * 100)}%`);
+            activeGlare.style.setProperty('--my', `${Math.round(y * 100)}%`);
+          }
+        });
+      }
+    });
+
+    mainEl.addEventListener('pointerout', (e) => {
+      if (activeTile && (!e.relatedTarget || !activeTile.contains(e.relatedTarget))) {
+        resetActiveTilt();
+      }
+    });
   }
 
   // Render Collapsible Character Biography Dossier (starts collapsed by default)
@@ -1578,16 +1830,19 @@
   // Render Standard Display Section (Hope Displays 1, 2, 6 + Kandy Base Numbered 3 + Kandy Neon 5)
   // [DOC §7.3] Standard Display Renderer (Rainbows, Base Sections & D6 Set/Char Groups)
   function renderDisplaySection(container, displayId) {
-    const meta = DISPLAYS.find(d => d.id === displayId);
+    const meta = DISPLAYS_BY_ID.get(displayId);
+    if (!meta) return;
     const isHopeSection = meta.owner === 'Hope';
     // On Hope's section: locked strictly to Pull Rarity with no sort-by control!
     const sortMode = isHopeSection ? 'rarity' : (state.sectionSort[displayId] || 'rarity');
 
-    const allSectionCards = CARDS.filter(c => c.display === displayId);
+    const allSectionCards = CARDS_BY_DISPLAY.get(displayId) || [];
     const ownedSectionCards = allSectionCards.filter(c => !isCardMissing(c));
     const missingSectionCards = allSectionCards.filter(c => isCardMissing(c));
 
     const isRainbowDisplay = displayId === 1 || displayId === 2;
+    const isCollapsibleBase = displayId === 3 || displayId === 5 || displayId === 7;
+    const isBaseCollapsed = isCollapsibleBase && Boolean(state.collapsedBaseDisplays[displayId]);
     const statusFilter = isRainbowDisplay ? (state.sectionStatusFilter[displayId] || 'owned') : 'all';
 
     let visibleCards = allSectionCards;
@@ -1680,19 +1935,37 @@
         ${titleBlockHTML}
         <div class="display-badges">
           <span class="pill ${meta.owner === 'Hope' ? 'pill-pink' : 'pill-cyan'}">${countBadgeText}</span>
+          ${isCollapsibleBase ? `<button type="button" class="btn btn-soft btn-jump-inserts" data-jump-inserts>⬇ Insert Sets</button>` : ''}
+          ${isCollapsibleBase ? `<button type="button" class="btn btn-soft btn-toggle-base" data-toggle-base aria-expanded="${isBaseCollapsed ? 'false' : 'true'}">${isBaseCollapsed ? '▸ Expand Base' : '▾ Collapse'}</button>` : ''}
           <button type="button" class="btn btn-primary btn-add-inline gh-only" data-add-display="${displayId}">➕ Add Card</button>
         </div>
       </div>
       ${rainbowBar}
-      <div class="view-bar">
+      <div class="view-bar"${isBaseCollapsed ? ' hidden' : ''}>
         <span style="font-size:0.84rem;color:var(--text-muted);font-weight:600;">💡 ${meta.extraNote}</span>
         <div class="section-toolbar">
           ${statusFilterHTML}
           ${sortControlHTML}
         </div>
       </div>
-      <div class="display-body"></div>
+      <div class="display-body"${isBaseCollapsed ? ' hidden' : ''}></div>
     `;
+
+    const jumpBtn = sec.querySelector('[data-jump-inserts]');
+    if (jumpBtn) {
+      jumpBtn.addEventListener('click', () => {
+        const target = container.querySelector('.inserts-master-bar');
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+
+    const collapseBtn = sec.querySelector('[data-toggle-base]');
+    if (collapseBtn) {
+      collapseBtn.addEventListener('click', () => {
+        state.collapsedBaseDisplays[displayId] = !state.collapsedBaseDisplays[displayId];
+        renderActiveTab();
+      });
+    }
 
     sec.querySelectorAll('.segmented button[data-sort]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -1714,6 +1987,10 @@
     }
 
     const body = sec.querySelector('.display-body');
+    if (isBaseCollapsed) {
+      container.appendChild(sec);
+      return;
+    }
 
     if (meta.groupedBySetAndChar) {
       const setOrder = ['2026 Topps Chrome Marvel Sapphire', '2026 Topps Neon Marvel'];
@@ -1770,9 +2047,10 @@
           grid.innerHTML = '<div style="padding:24px;color:var(--text-muted);font-weight:700;">No cards in this filter view.</div>';
         }
       } else {
-        sortedCards.forEach(c => grid.appendChild(createCardTile(c)));
+        body.appendChild(grid);
+        renderChunkedCards(grid, sortedCards, 60, body);
       }
-      body.appendChild(grid);
+      if (!sortedCards.length) body.appendChild(grid);
     }
 
     container.appendChild(sec);
@@ -1794,7 +2072,7 @@
 
   function populateAccordionBody(bodyEl, meta) {
     const displayId = meta.id;
-    const allSectionCards = CARDS.filter(c => c.display === displayId);
+    const allSectionCards = CARDS_BY_DISPLAY.get(displayId) || [];
     const { ownedCards: ownedSectionCards, missingCards: missingSectionCards, uniqueTotal, uniqueOwned, pct } = getSectionChecklistStats(allSectionCards);
     const statusFilter = state.sectionStatusFilter[displayId] || 'owned';
     // Default: Pull Rarity for Owned, exact Card # Checklist Order for All/Missing (respects user override)
@@ -1884,8 +2162,8 @@
     } else {
       const grid = document.createElement('div');
       grid.className = 'cards-grid';
-      sortedCards.forEach(c => grid.appendChild(createCardTile(c)));
       host.appendChild(grid);
+      renderChunkedCards(grid, sortedCards, 60, host);
     }
   }
 
@@ -1906,16 +2184,29 @@
     renderDisplaySection(container, baseDisplayId);
 
     // 2. Insert Sets Master Header & Controls (Zero Money Values!)
-    const allInsertCards = CARDS.filter(c => insertIds.has(c.display));
+    const allInsertCards = [];
+    insertDisplays.forEach(d => {
+      const list = CARDS_BY_DISPLAY.get(d.id) || [];
+      for (let i = 0; i < list.length; i++) allInsertCards.push(list[i]);
+    });
     const ownedInsertCards = allInsertCards.filter(c => !isCardMissing(c));
     const sectionsWithOwned = insertDisplays.filter(d =>
-      CARDS.some(c => c.display === d.id && !isCardMissing(c))
+      (CARDS_BY_DISPLAY.get(d.id) || []).some(c => !isCardMissing(c))
     );
 
     const activeFilter = state[filterStateKey] || 'all';
-    const visibleInsertDisplays = activeFilter === 'with-owned'
-      ? sectionsWithOwned
-      : insertDisplays;
+    const searchVal = (state.insertSearch && state.insertSearch[filterStateKey]) || '';
+
+    const filterInsertDisplays = (queryStr) => {
+      const baseList = activeFilter === 'with-owned' ? sectionsWithOwned : insertDisplays;
+      const needle = (queryStr || '').trim().toLowerCase();
+      if (!needle) return baseList;
+      return baseList.filter(d => {
+        if (`${d.title} ${d.subtitle || ''} ${d.extraNote || ''}`.toLowerCase().includes(needle)) return true;
+        const secCards = CARDS_BY_DISPLAY.get(d.id) || [];
+        return secCards.some(c => `${c.character} ${c.cardNum} ${c.parallel} ${c.artist || ''}`.toLowerCase().includes(needle));
+      });
+    };
 
     const masterBar = document.createElement('div');
     masterBar.className = 'inserts-master-bar';
@@ -1925,6 +2216,7 @@
         <p>${ownedInsertCards.length} of ${allInsertCards.length} checklist cards collected across ${sectionsWithOwned.length} active sets</p>
       </div>
       <div class="inserts-master-actions">
+        <input type="search" class="insert-search-input" value="${escHtml(searchVal)}" placeholder="Filter insert set or character..." aria-label="Filter insert sets or character" />
         <div class="segmented">
           <button class="${activeFilter === 'all' ? 'active' : ''}" data-ifilter="all">All Sets (${insertDisplays.length})</button>
           <button class="${activeFilter === 'with-owned' ? 'active' : ''}" data-ifilter="with-owned">With Owned (${sectionsWithOwned.length})</button>
@@ -1934,6 +2226,77 @@
       </div>
     `;
 
+    const accordionsWrap = document.createElement('div');
+    accordionsWrap.className = 'insert-accordions-list';
+
+    function renderAccordionList() {
+      accordionsWrap.innerHTML = '';
+      const visibleInsertDisplays = filterInsertDisplays(state.insertSearch[filterStateKey]);
+      if (!visibleInsertDisplays.length) {
+        accordionsWrap.innerHTML = '<div class="empty-owned-state" style="margin-bottom:16px;">No insert sets match that filter.</div>';
+        return;
+      }
+      visibleInsertDisplays.forEach(meta => {
+        const secCards = CARDS_BY_DISPLAY.get(meta.id) || [];
+        const { ownedCards, uniqueTotal, uniqueOwned, pct } = getSectionChecklistStats(secCards);
+        const ownedPillText = ownedCards.length > uniqueOwned
+          ? `${ownedCards.length} Owned (${uniqueOwned}/${uniqueTotal})`
+          : `${ownedCards.length} / ${uniqueTotal} Owned`;
+        const isOpen = Boolean(state.expandedInserts[meta.id]);
+
+        const acc = document.createElement('section');
+        acc.className = 'insert-accordion' +
+          (ownedCards.length > 0 ? ' has-owned' : '') +
+          (isOpen ? ' is-open' : '');
+
+        acc.innerHTML = `
+          <button type="button" class="accordion-trigger" aria-expanded="${isOpen ? 'true' : 'false'}">
+            <div class="accordion-left">
+              <span class="accordion-chevron" aria-hidden="true">▸</span>
+              <div class="accordion-heading">
+                <span class="accordion-title">${escHtml(meta.title)}</span>
+                <span class="accordion-sub">${escHtml(meta.subtitle)}</span>
+              </div>
+            </div>
+            <div class="accordion-right">
+              <div class="mini-progress-wrap" title="${pct}% complete">
+                <div class="mini-progress-track"><div class="mini-progress-fill" style="width:${pct}%"></div></div>
+                <span class="mini-progress-pct">${pct}%</span>
+              </div>
+              <span class="pill ${ownedCards.length > 0 ? 'pill-owned-hit' : 'pill-zero'}">${ownedPillText}</span>
+            </div>
+          </button>
+          <div class="accordion-body"></div>
+        `;
+
+        const trigger = acc.querySelector('.accordion-trigger');
+        const bodyEl = acc.querySelector('.accordion-body');
+
+        if (isOpen) {
+          populateAccordionBody(bodyEl, meta);
+        }
+
+        trigger.addEventListener('click', () => {
+          const nowOpen = !state.expandedInserts[meta.id];
+          state.expandedInserts[meta.id] = nowOpen;
+          acc.classList.toggle('is-open', nowOpen);
+          trigger.setAttribute('aria-expanded', nowOpen ? 'true' : 'false');
+          if (nowOpen && !bodyEl.hasChildNodes()) {
+            populateAccordionBody(bodyEl, meta);
+          }
+        });
+
+        accordionsWrap.appendChild(acc);
+      });
+    }
+
+    const searchInput = masterBar.querySelector('.insert-search-input');
+    const onInsertSearch = debounce(() => {
+      state.insertSearch[filterStateKey] = searchInput.value;
+      renderAccordionList();
+    }, 150);
+    searchInput.addEventListener('input', onInsertSearch);
+
     masterBar.querySelectorAll('button[data-ifilter]').forEach(btn => {
       btn.addEventListener('click', () => {
         state[filterStateKey] = btn.dataset.ifilter;
@@ -1942,70 +2305,18 @@
     });
 
     masterBar.querySelector('[data-expand-all]').addEventListener('click', () => {
-      visibleInsertDisplays.forEach(d => { state.expandedInserts[d.id] = true; });
-      rerenderFn(container);
+      filterInsertDisplays(state.insertSearch[filterStateKey]).forEach(d => { state.expandedInserts[d.id] = true; });
+      renderAccordionList();
     });
 
     masterBar.querySelector('[data-collapse-all]').addEventListener('click', () => {
       insertDisplays.forEach(d => { state.expandedInserts[d.id] = false; });
-      rerenderFn(container);
+      renderAccordionList();
     });
 
     container.appendChild(masterBar);
-
-    // 3. Render Each Collapsible Insert Section (Zero Money Values!)
-    visibleInsertDisplays.forEach(meta => {
-      const secCards = CARDS.filter(c => c.display === meta.id);
-      const { ownedCards, uniqueTotal, uniqueOwned, pct } = getSectionChecklistStats(secCards);
-      const ownedPillText = ownedCards.length > uniqueOwned
-        ? `${ownedCards.length} Owned (${uniqueOwned}/${uniqueTotal})`
-        : `${ownedCards.length} / ${uniqueTotal} Owned`;
-      const isOpen = Boolean(state.expandedInserts[meta.id]);
-
-      const acc = document.createElement('section');
-      acc.className = 'insert-accordion' +
-        (ownedCards.length > 0 ? ' has-owned' : '') +
-        (isOpen ? ' is-open' : '');
-
-      acc.innerHTML = `
-        <button type="button" class="accordion-trigger" aria-expanded="${isOpen ? 'true' : 'false'}">
-          <div class="accordion-left">
-            <span class="accordion-chevron" aria-hidden="true">▸</span>
-            <div class="accordion-heading">
-              <span class="accordion-title">${meta.title}</span>
-              <span class="accordion-sub">${meta.subtitle}</span>
-            </div>
-          </div>
-          <div class="accordion-right">
-            <div class="mini-progress-wrap" title="${pct}% complete">
-              <div class="mini-progress-track"><div class="mini-progress-fill" style="width:${pct}%"></div></div>
-              <span class="mini-progress-pct">${pct}%</span>
-            </div>
-            <span class="pill ${ownedCards.length > 0 ? 'pill-owned-hit' : 'pill-zero'}">${ownedPillText}</span>
-          </div>
-        </button>
-        <div class="accordion-body"></div>
-      `;
-
-      const trigger = acc.querySelector('.accordion-trigger');
-      const bodyEl = acc.querySelector('.accordion-body');
-
-      if (isOpen) {
-        populateAccordionBody(bodyEl, meta);
-      }
-
-      trigger.addEventListener('click', () => {
-        const nowOpen = !state.expandedInserts[meta.id];
-        state.expandedInserts[meta.id] = nowOpen;
-        acc.classList.toggle('is-open', nowOpen);
-        trigger.setAttribute('aria-expanded', nowOpen ? 'true' : 'false');
-        if (nowOpen && !bodyEl.hasChildNodes()) {
-          populateAccordionBody(bodyEl, meta);
-        }
-      });
-
-      container.appendChild(acc);
-    });
+    container.appendChild(accordionsWrap);
+    renderAccordionList();
   }
 
   function renderKandyChromeVault(container) {
@@ -2071,6 +2382,7 @@
         else if (f.quickTag === 'auto' && !c.tags.includes('Autograph')) return false;
         else if (f.quickTag === 'casehit' && !c.tags.includes('Case Hit')) return false;
         else if (f.quickTag === 'special' && !(c.tags.includes('Alpha #1') || c.tags.includes('Bookend'))) return false;
+        else if (f.quickTag === 'needs-photo' && !isCardNeedingPhoto(c)) return false;
       }
       if (f.search.trim()) {
         const q = f.search.trim().toLowerCase();
@@ -2086,15 +2398,21 @@
     document.getElementById('explorer-summary').textContent =
       f.quickTag === 'missing'
         ? `Showing ${list.length} Missing Checklist Slots`
-        : `Showing ${list.length} of ${totalOwned} owned cards`;
+        : (f.quickTag === 'needs-photo'
+            ? `Showing ${list.length} owned card${list.length === 1 ? '' : 's'} needing a real photo`
+            : `Showing ${list.length} of ${totalOwned} owned cards`);
 
     const grid = document.getElementById('explorer-grid');
-    grid.innerHTML = '';
+    if (grid.parentNode) {
+      grid.parentNode.querySelectorAll(':scope > .load-more-bar').forEach(el => el.remove());
+    }
     if (!list.length) {
-      grid.innerHTML = '<div style="padding:36px;text-align:center;color:var(--text-muted);font-weight:700;">No cards match those filters—try clearing your search!</div>';
+      grid.innerHTML = f.quickTag === 'needs-photo'
+        ? '<div style="padding:36px;text-align:center;color:var(--text-muted);font-weight:700;">🎉 Every tracked owned card already has a photo!</div>'
+        : '<div style="padding:36px;text-align:center;color:var(--text-muted);font-weight:700;">No cards match those filters—try clearing your search!</div>';
       return;
     }
-    list.forEach(c => grid.appendChild(createCardTile(c)));
+    renderChunkedCards(grid, list, 60, grid.parentNode);
   }
 
   // Render Sets, Checklists, Pull Odds & Chase Tracker Tab (Zero Money Values!)
@@ -2260,6 +2578,10 @@
       `Subtotal (${modeLabel}): ${fmtGBP(filteredSubtotal)}`;
 
     const rankedTbody = document.getElementById('val-ranked-tbody');
+    const valTableWrap = rankedTbody.closest('.table-wrap');
+    if (valTableWrap && valTableWrap.parentNode) {
+      valTableWrap.parentNode.querySelectorAll(':scope > .load-more-bar').forEach(el => el.remove());
+    }
     rankedTbody.innerHTML = '';
 
     if (!filteredList.length) {
@@ -2267,8 +2589,11 @@
       return;
     }
 
-    const frag = document.createDocumentFragment();
-    filteredList.forEach((c, idx) => {
+    const ROW_CHUNK = 100;
+    let shownRows = 0;
+    let valLoadBar = null;
+
+    function buildValRow(c, idx) {
       const rank = idx + 1;
       const rankClass = rank <= 3 ? `rank-${rank}` : '';
       const serial = getCardSerial(c);
@@ -2305,12 +2630,48 @@
       `;
 
       const thumbImg = tr.querySelector('.val-thumb img');
-      attachSmartImage(thumbImg, c, null);
+      attachSmartImage(thumbImg, c, null, true);
       tr.addEventListener('click', () => openCardModal(c, true));
-      frag.appendChild(tr);
-    });
+      return tr;
+    }
 
-    rankedTbody.appendChild(frag);
+    function appendValRows(count) {
+      const frag = document.createDocumentFragment();
+      const end = Math.min(filteredList.length, shownRows + count);
+      for (let i = shownRows; i < end; i++) {
+        frag.appendChild(buildValRow(filteredList[i], i));
+      }
+      rankedTbody.appendChild(frag);
+      shownRows = end;
+      updateValBar();
+    }
+
+    function updateValBar() {
+      if (shownRows >= filteredList.length || !valTableWrap) {
+        if (valLoadBar) valLoadBar.remove();
+        valLoadBar = null;
+        return;
+      }
+      if (!valLoadBar) {
+        valLoadBar = document.createElement('div');
+        valLoadBar.className = 'load-more-bar';
+        valTableWrap.parentNode.insertBefore(valLoadBar, valTableWrap.nextSibling);
+      }
+      const remaining = filteredList.length - shownRows;
+      const nextStep = Math.min(ROW_CHUNK, remaining);
+      valLoadBar.innerHTML = `
+        <span class="load-more-info">Showing <strong>${shownRows}</strong> of <strong>${filteredList.length}</strong> ranked cards</span>
+        <div class="load-more-actions">
+          <button type="button" class="btn btn-primary" data-val-next>➕ Load ${nextStep} More</button>
+          ${remaining > ROW_CHUNK ? `<button type="button" class="btn btn-soft" data-val-all>Show All (${remaining} remaining)</button>` : ''}
+        </div>
+      `;
+      valLoadBar.querySelector('[data-val-next]').addEventListener('click', () => appendValRows(ROW_CHUNK));
+      const allBtn = valLoadBar.querySelector('[data-val-all]');
+      if (allBtn) allBtn.addEventListener('click', () => appendValRows(filteredList.length - shownRows));
+    }
+
+    appendValRows(ROW_CHUNK);
   }
 
 
@@ -2468,7 +2829,7 @@
     const img = document.getElementById('modal-img');
     attachSmartImage(img, card, null);
 
-    const dispMeta = DISPLAYS.find(d => d.id === card.display);
+    const dispMeta = DISPLAYS_BY_ID.get(card.display);
     document.getElementById('modal-title').textContent = card.character;
     document.getElementById('modal-subtitle').textContent = `${card.set} · ${card.cardNum} · ${card.parallel}`;
     document.getElementById('modal-owner-badge').textContent =
@@ -2524,11 +2885,13 @@
         valLow = valNum;
         valHigh = valNum;
       }
+      const hadPhotoAlready = Boolean(state.sessionPhotos[card.id] || state.realPhotoLoaded[card.id] === true || (state.stagedCardPhoto && currentModalCard && currentModalCard.id === card.id));
       state.statusOverrides[card.id] = {
         missing: false,
         serial: finalSerial,
         valLow,
         valHigh,
+        ...(hadPhotoAlready ? {} : { needsPhoto: true }),
         updatedAt: Date.now()
       };
     }
@@ -2779,6 +3142,25 @@
       }
     }
 
+    // 3b. Duplicate owned-card check in this sub-section
+    const normNum = normalizeCardNumInput(rawNum).toUpperCase();
+    const effectivePar = (officialPar ? officialPar.name : rawPar).trim().toLowerCase();
+    if (normNum && (CARDS_BY_DISPLAY.get(displayId) || []).length > 0) {
+      const dupes = (CARDS_BY_DISPLAY.get(displayId) || []).filter(c => {
+        if (isCardMissing(c)) return false;
+        if (String(c.cardNum || '').toUpperCase() !== normNum) return false;
+        if (effectivePar && String(c.parallel || '').trim().toLowerCase() !== effectivePar) return false;
+        if (serial !== 'Unnumbered') {
+          return getCardSerial(c).toLowerCase() === serial.toLowerCase();
+        }
+        return true;
+      });
+      if (dupes.length > 0) {
+        const d0 = dupes[0];
+        warnings.push(`Possible duplicate: You already own ${d0.character} ${d0.cardNum} (${d0.parallel} · ${getCardSerial(d0)}) in this section.`);
+      }
+    }
+
     // 4. Render live validation summary banner
     const valBox = document.getElementById('add-validation-box');
     if (valBox) {
@@ -2959,6 +3341,7 @@
       baseFilename,
       recommendedPath: `assets/cards/${folder}/${baseFilename}.jpg`,
       placeholderSvg: null,
+      hasPhoto: Boolean(state.stagedAddPhoto),
       missing: false,
       isCustom: true,
       updatedAt: Date.now()
@@ -3086,7 +3469,7 @@
   }
 
   // [DOC §7.5 & §4.6] Commit Added Custom Card (Appends to custom-cards.json without touching data.js)
-  async function commitNewCard(saveToGitHub = false) {
+  async function commitNewCard(saveToGitHub = false, keepOpen = false) {
     const numVal = (document.getElementById('add-card-num').value || '').trim();
     const charVal = (document.getElementById('add-character').value || '').trim();
     const st = document.getElementById('add-card-status');
@@ -3113,9 +3496,11 @@
     const session = addModalSession;
     const stagedPhoto = state.stagedAddPhoto;
     const ghBtn = document.getElementById('add-save-gh-btn');
+    const anotherBtn = document.getElementById('add-save-another-btn');
     const locBtn = document.getElementById('add-save-local-btn');
 
     ghBtn.disabled = true;
+    if (anotherBtn) anotherBtn.disabled = true;
     locBtn.disabled = true;
 
     try {
@@ -3131,12 +3516,18 @@
           );
           markRecentUpload(newCard.recommendedPath);
           state.recentUploads = loadRecentUploads();
+          await uploadCardThumbToGitHub(
+            newCard,
+            stagedPhoto.outBlob,
+            `Add card thumbnail: ${newCard.character} (${newCard.cardNum} ${newCard.serial})`
+          );
         }
         setSessionPhoto(newCard.id, stagedPhoto.outBlob);
         state.realPhotoLoaded[newCard.id] = true;
         clearFailedImageCacheForCard(newCard);
         // Tag GitHub-synced blobs with syncedAt so they auto-evict from IndexedDB once live on Cloudflare
         await saveLocalPhotoBlob(newCard.id, stagedPhoto.outBlob, saveToGitHub ? Date.now() : null);
+        await refreshPendingLocalPhotosCount();
       }
 
       // 2. Append card to customStore WITHOUT touching any existing cards or empty slots!
@@ -3167,12 +3558,32 @@
         ? `✅ Added ${newCard.character} (${newCard.cardNum} · ${newCard.serial}) & saved to GitHub!`
         : `💾 Added ${newCard.character} (${newCard.cardNum} · ${newCard.serial}) locally!`;
       if (addModalSession === session) {
-        st.textContent = msg;
-        st.className = 'upload-status ok';
-        clearTimeout(addModalCloseTimer);
-        addModalCloseTimer = setTimeout(() => {
-          if (addModalSession === session) closeAddCardModal();
-        }, 1050);
+        if (keepOpen) {
+          const keepDetails = Boolean(document.getElementById('add-keep-details')?.checked);
+          document.getElementById('add-card-num').value = '';
+          document.getElementById('add-character').value = '';
+          document.getElementById('add-numbered').value = '';
+          document.getElementById('add-val-low').value = '';
+          document.getElementById('add-val-high').value = '';
+          const pickSel = document.getElementById('add-checklist-pick');
+          if (pickSel) pickSel.value = '';
+          if (!keepDetails) {
+            document.getElementById('add-parallel').value = '';
+            document.getElementById('add-grade').value = '';
+            document.getElementById('add-artist').value = '';
+          }
+          clearStagedAddPhoto();
+          st.textContent = `${msg} Ready for your next card!`;
+          st.className = 'upload-status ok';
+          document.getElementById('add-card-num').focus();
+        } else {
+          st.textContent = msg;
+          st.className = 'upload-status ok';
+          clearTimeout(addModalCloseTimer);
+          addModalCloseTimer = setTimeout(() => {
+            if (addModalSession === session) closeAddCardModal();
+          }, 1050);
+        }
       }
       showToast(msg);
     } catch (err) {
@@ -3182,6 +3593,7 @@
       }
     } finally {
       ghBtn.disabled = false;
+      if (anotherBtn) anotherBtn.disabled = false;
       locBtn.disabled = false;
     }
   }
@@ -3201,6 +3613,7 @@
       saveLocalStatusOverrides(state.statusOverrides);
     }
     await deleteLocalPhotoBlob(card.id);
+    await refreshPendingLocalPhotosCount();
 
     syncCardsArray();
     renderActiveTab();
@@ -3213,6 +3626,10 @@
           await deleteFromGitHubIfExists(
             card.recommendedPath,
             `Remove deleted card photo: ${card.character} (${card.cardNum})`
+          ).catch(() => {});
+          await deleteFromGitHubIfExists(
+            getThumbRepoPath(card),
+            `Remove deleted card thumbnail: ${card.character} (${card.cardNum})`
           ).catch(() => {});
         }
         showToast(`☁️ Removed ${card.character} & synced to GitHub.`);
@@ -3556,13 +3973,41 @@
     }
   }
 
+  function setActiveTab(tabName, updateHash = true) {
+    const nextTab = VALID_TABS.has(tabName) ? tabName : 'hope';
+    state.activeTab = nextTab;
+    if (updateHash && window.location.hash !== `#${nextTab}`) {
+      try { history.replaceState(null, '', `#${nextTab}`); } catch (_) {}
+    }
+    renderActiveTab();
+  }
+
   // Render active tab
-  // [DOC §7.3] Central Tab Router (renders only active tab for fast performance)
+  // [DOC §7.3] Central Tab Router (unmounts inactive tab DOMs + renders only active tab for low memory & fast switching)
   function renderActiveTab() {
     renderHeroStats();
     updateGHButtonState();
     document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === state.activeTab));
     document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === `panel-${state.activeTab}`));
+
+    // Clear heavy inactive tab DOM containers so nodes never accumulate across tab switches
+    const tabContainers = {
+      hope: 'hope-displays-wrap',
+      chrome: 'chrome-displays-wrap',
+      neon: 'neon-displays-wrap',
+      sapphire: 'sapphire-displays-wrap',
+      explorer: 'explorer-grid',
+      values: 'val-ranked-tbody'
+    };
+    Object.entries(tabContainers).forEach(([tabKey, elId]) => {
+      if (tabKey !== state.activeTab) {
+        const el = document.getElementById(elId);
+        if (el && el.hasChildNodes()) el.innerHTML = '';
+        if (el && el.parentNode) {
+          el.parentNode.querySelectorAll(':scope > .load-more-bar').forEach(b => b.remove());
+        }
+      }
+    });
 
     if (state.activeTab === 'hope') {
       const wrap = document.getElementById('hope-displays-wrap');
@@ -3760,8 +4205,16 @@
       if (file && file.type.startsWith('image/')) stageAddCardPhotoBlob(file);
     });
 
-    document.getElementById('add-save-gh-btn').addEventListener('click', () => commitNewCard(true));
-    document.getElementById('add-save-local-btn').addEventListener('click', () => commitNewCard(false));
+    document.getElementById('add-save-gh-btn').addEventListener('click', () => commitNewCard(true, false));
+    const addSaveAnotherBtn = document.getElementById('add-save-another-btn');
+    if (addSaveAnotherBtn) {
+      addSaveAnotherBtn.addEventListener('click', () => commitNewCard(true, true));
+    }
+    document.getElementById('add-save-local-btn').addEventListener('click', () => commitNewCard(false, false));
+    document.getElementById('add-card-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      commitNewCard(hasGitHubEditPermissions(), true);
+    });
     document.getElementById('modal-delete-custom-btn').addEventListener('click', () => deleteCustomCard(currentModalCard));
     if (topVerPill) topVerPill.addEventListener('click', openAboutModal);
     document.getElementById('about-close-btn').addEventListener('click', closeAboutModal);
@@ -3769,10 +4222,32 @@
       if (e.target.id === 'about-modal') closeAboutModal();
     });
 
-    // Tabs
+    // Tabs (with URL hash persistence)
     document.querySelectorAll('.tab-btn').forEach(btn => {
-      btn.addEventListener('click', () => { state.activeTab = btn.dataset.tab; renderActiveTab(); });
+      btn.addEventListener('click', () => setActiveTab(btn.dataset.tab, true));
     });
+    window.addEventListener('hashchange', () => {
+      const tabFromHash = loadInitialActiveTab();
+      if (tabFromHash !== state.activeTab) {
+        setActiveTab(tabFromHash, false);
+      }
+    });
+
+    // Single delegated interaction handler for all card tiles
+    setupDelegatedCardInteractions();
+
+    // Floating Back-to-Top button
+    const backToTopBtn = document.getElementById('back-to-top-btn');
+    if (backToTopBtn) {
+      const updateBackToTop = () => {
+        backToTopBtn.classList.toggle('visible', window.scrollY > 550);
+      };
+      window.addEventListener('scroll', updateBackToTop, { passive: true });
+      backToTopBtn.addEventListener('click', () => {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+      updateBackToTop();
+    }
 
     // Estimated Values tab controls
     document.querySelectorAll('#val-mode-switcher button').forEach(btn => {
@@ -3789,9 +4264,12 @@
       });
     });
 
-    document.getElementById('val-search').addEventListener('input', (e) => {
-      state.valSearch = e.target.value;
+    const onValSearch = debounce((val) => {
+      state.valSearch = val;
       renderValuesTab();
+    }, 150);
+    document.getElementById('val-search').addEventListener('input', (e) => {
+      onValSearch(e.target.value);
     });
 
     // Animations Play/Pause toggle (accessible + reduced-motion friendly)
@@ -3814,11 +4292,18 @@
       if (e.target.id === 'gif-lightbox-modal') closeGifLightbox();
     });
 
-    // Theme switcher
-    document.getElementById('theme-toggle').addEventListener('click', (e) => {
+    // Theme switcher (persisted in localStorage)
+    const themeToggleBtn = document.getElementById('theme-toggle');
+    const syncThemeButtonLabel = () => {
+      const isDark = document.body.classList.contains('dark-vault');
+      themeToggleBtn.textContent = isDark ? '🌈 Bubble Pop Mode' : '🌙 Dark Vault Mode';
+    };
+    syncThemeButtonLabel();
+    themeToggleBtn.addEventListener('click', () => {
       document.body.classList.toggle('dark-vault');
       const isDark = document.body.classList.contains('dark-vault');
-      e.currentTarget.textContent = isDark ? '🌈 Bubble Pop Mode' : '🌙 Dark Vault Mode';
+      try { localStorage.setItem(THEME_PREF_KEY, isDark ? 'dark' : 'light'); } catch (_) {}
+      syncThemeButtonLabel();
     });
 
     // Sparkle button
@@ -3832,8 +4317,12 @@
     document.getElementById('load-folder-btn').addEventListener('click', () => folderInput.click());
     folderInput.addEventListener('change', (e) => handleFolderUpload(e.target.files));
 
-    // Explorer Filters
-    document.getElementById('f-search').addEventListener('input', e => { state.filters.search = e.target.value; renderExplorer(); });
+    // Explorer Filters (debounced search)
+    const onExplorerSearch = debounce((val) => {
+      state.filters.search = val;
+      renderExplorer();
+    }, 150);
+    document.getElementById('f-search').addEventListener('input', e => { onExplorerSearch(e.target.value); });
     document.getElementById('f-owner').addEventListener('change', e => { state.filters.owner = e.target.value; renderExplorer(); });
     document.getElementById('f-display').addEventListener('change', e => { state.filters.display = e.target.value; renderExplorer(); });
     document.getElementById('f-set').addEventListener('change', e => { state.filters.set = e.target.value; renderExplorer(); });
@@ -3857,15 +4346,44 @@
       const st = document.getElementById('gh-test-status');
       btn.disabled = true;
       btn.textContent = '⏳ Pushing...';
-      st.textContent = 'Syncing local card statuses & custom cards to GitHub...';
+      st.textContent = 'Checking for queued local photos & changes...';
       st.className = 'upload-status';
       try {
+        const pendingPhotos = await getPendingLocalPhotoEntries();
+        for (let i = 0; i < pendingPhotos.length; i++) {
+          const { cardId, blob, card } = pendingPhotos[i];
+          st.textContent = `⏳ Uploading queued local photo ${i + 1} / ${pendingPhotos.length}: ${card.character}...`;
+          const b64 = await readBlobAsBase64(blob);
+          await uploadToGitHub(
+            card.recommendedPath,
+            b64,
+            `Sync queued local card photo: ${card.character} (${card.cardNum} ${getCardSerial(card)})`
+          );
+          markRecentUpload(card.recommendedPath);
+          state.recentUploads = loadRecentUploads();
+          await uploadCardThumbToGitHub(
+            card,
+            blob,
+            `Sync queued local card thumbnail: ${card.character} (${card.cardNum} ${getCardSerial(card)})`
+          );
+          await saveLocalPhotoBlob(cardId, blob, Date.now());
+          clearFailedImageCacheForCard(card);
+          if (card.isCustom) card.hasPhoto = true;
+          if (state.statusOverrides[cardId] && state.statusOverrides[cardId].needsPhoto) {
+            delete state.statusOverrides[cardId].needsPhoto;
+            saveLocalStatusOverrides(state.statusOverrides);
+          }
+        }
+        await refreshPendingLocalPhotosCount();
+
+        st.textContent = '⏳ Syncing card statuses & custom cards to GitHub...';
         await saveStatusOverridesToGitHub('Sync local card statuses to GitHub');
         await saveCustomCardsToGitHub('Sync local custom cards to GitHub');
         renderActiveTab();
-        st.textContent = '✅ All local changes synced to GitHub! Live site refreshes in ~45s.';
+        const photoNote = pendingPhotos.length ? ` (including ${pendingPhotos.length} queued photo${pendingPhotos.length === 1 ? '' : 's'})` : '';
+        st.textContent = `✅ All local changes${photoNote} synced to GitHub! Live site updates in ~30s.`;
         st.className = 'upload-status ok';
-        showToast('✅ Local changes pushed to GitHub!');
+        showToast(`✅ Local changes${photoNote} pushed to GitHub!`);
       } catch (err) {
         st.textContent = `❌ Sync failed: ${err.message}`;
         st.className = 'upload-status err';
@@ -4166,6 +4684,21 @@
           staged.outBase64,
           `Update card photo: ${targetCard.character} (${targetCard.cardNum} ${getCardSerial(targetCard)})`
         );
+        await uploadCardThumbToGitHub(
+          targetCard,
+          staged.outBlob,
+          `Update card thumbnail: ${targetCard.character} (${targetCard.cardNum} ${getCardSerial(targetCard)})`
+        );
+
+        if (targetCard.isCustom && targetCard.hasPhoto === false) {
+          targetCard.hasPhoto = true;
+          saveLocalCustomStore(state.customStore);
+          await saveCustomCardsToGitHub(`Mark photo added: ${targetCard.character} (${targetCard.cardNum})`).catch(() => {});
+        }
+        if (state.statusOverrides[targetCard.id] && state.statusOverrides[targetCard.id].needsPhoto) {
+          delete state.statusOverrides[targetCard.id].needsPhoto;
+          saveLocalStatusOverrides(state.statusOverrides);
+        }
 
         if (shouldAlsoMarkOwned) {
           pendingModalMissingState = false;
@@ -4183,6 +4716,7 @@
         clearFailedImageCacheForCard(targetCard);
         // Update IndexedDB with the new photo (syncedAt auto-evicts after 10 min so old photos never resurrect!)
         await saveLocalPhotoBlob(targetCard.id, staged.outBlob, Date.now());
+        await refreshPendingLocalPhotosCount();
         markRecentUpload(targetCard.recommendedPath);
         state.recentUploads = loadRecentUploads();
 
@@ -4246,6 +4780,8 @@
         state.realPhotoLoaded[targetCard.id] = true;
         clearFailedImageCacheForCard(targetCard);
         await saveLocalPhotoBlob(targetCard.id, staged.outBlob, null);
+        await refreshPendingLocalPhotosCount();
+        updateDriftIndicatorUI();
         if (cardModalSession === session) {
           document.getElementById('modal-img').src = keepUrl;
           statusEl.textContent = `💾 Saved locally as ${exactFilename}! (Put in assets/cards/${targetCard.folder}/)`;
