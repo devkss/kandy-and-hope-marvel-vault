@@ -384,3 +384,26 @@ test('local provider always tags output as estimated until live web search is im
   assert.equal(out[0].basis, 'estimated');
   assert.doesNotMatch(out[0].sourceTitle, /Web Search$/);
 });
+
+test('validateAndSanitizeEstimate preserves 550-char rationales and trims over-length rationales cleanly at sentence boundary', () => {
+  const s1 = 'Valuation is based on same-set 2026 Topps Neon /10 sales alongside 2025 Topps Chrome Marvel /10 tier sales for Daredevil, which reliably command $110 to $160 USD raw.';
+  const s2 = 'With steep hobby pull odds of 1:625 packs and a minuscule print run of 10, demand remains strong among MCU and Marvel comics character collectors.';
+  const s3 = 'Converted at the specified rate of £0.7815 per $1 USD, this benchmark translates to roughly £86 to £125 GBP.';
+  const s4 = 'Serial 08/10 represents a standard mid-serial number with no alpha or bookend premium applied.';
+  const mediumRationale = `${s1} ${s2} ${s3} ${s4}`; // ~512 chars
+  const resMed = validateAndSanitizeEstimate(
+    { low: 86, high: 125, basis: 'tier-comp', note: 'Tier comp', rationale: mediumRationale },
+    { printRun: 10 }
+  );
+  assert.equal(resMed.ok, true);
+  assert.equal(resMed.entry.rationale, mediumRationale, '512-char rationale must not be clipped mid-sentence');
+
+  const veryLong = `${mediumRationale} Extra filler sentence one that pushes total length well past the maximum allowed limit for the popup card summary. Extra trailing unfinished words ` + 'word '.repeat(50);
+  const resLong = validateAndSanitizeEstimate(
+    { low: 86, high: 125, basis: 'tier-comp', note: 'Tier comp', rationale: veryLong },
+    { printRun: 10 }
+  );
+  assert.equal(resLong.ok, true);
+  assert.ok(resLong.entry.rationale.length <= 700);
+  assert.match(resLong.entry.rationale, /[.!?]$/, 'Over-length rationale must end cleanly at a sentence boundary');
+});

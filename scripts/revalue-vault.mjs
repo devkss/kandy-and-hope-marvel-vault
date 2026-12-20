@@ -227,6 +227,18 @@ function cleanText(val, maxLen) {
   return String(val ?? '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
+function cleanSentenceText(val, maxLen) {
+  const s = String(val ?? '').replace(/\s+/g, ' ').trim();
+  if (s.length <= maxLen) return s;
+  const sliced = s.slice(0, maxLen);
+  const lastEnd = Math.max(sliced.lastIndexOf('.'), sliced.lastIndexOf('!'), sliced.lastIndexOf('?'));
+  if (lastEnd >= Math.floor(maxLen * 0.45)) {
+    return sliced.slice(0, lastEnd + 1).trim();
+  }
+  const lastSpace = sliced.lastIndexOf(' ');
+  return (lastSpace > 0 ? sliced.slice(0, lastSpace) : sliced).trim();
+}
+
 export function validateAndSanitizeEstimate(raw, card) {
   if (!raw || typeof raw !== 'object') return { ok: false, reason: 'missing object' };
   const rawLow = Number(raw.low);
@@ -255,7 +267,7 @@ export function validateAndSanitizeEstimate(raw, card) {
   if (sourceTitle) entry.sourceTitle = sourceTitle;
 
   if (mid >= 50) {
-    const rationale = cleanText(raw.rationale || '', 480);
+    const rationale = cleanSentenceText(raw.rationale || '', 700);
     if (rationale) entry.rationale = rationale;
     if (Array.isArray(raw.comps)) {
       const comps = raw.comps
@@ -287,7 +299,7 @@ function buildValuationPrompt(cards, { tier, fxRateUsdToGbp, requireRationale, s
 
   const rationaleRule = (tier === 1 || requireRationale)
     ? `For EVERY card whose Mid GBP estimate ((low + high) / 2) is £50 or over (and always if requireRationale is true), you MUST provide:
-- "rationale": 2-4 crisp, factual sentences suitable for an eBay listing or insurance summary explaining what the valuation is based on (recent sold comp range, print run/pull odds, character demand, slab/alpha/bookend premium, and GBP conversion at £${fxRateUsdToGbp}/$1).
+- "rationale": 2-4 crisp, factual sentences (under 550 characters total) suitable for an eBay listing or insurance summary explaining what the valuation is based on (recent sold comp range, print run/pull odds, character demand, slab/alpha/bookend premium, and GBP conversion at £${fxRateUsdToGbp}/$1).
 - "comps": 1-3 short comparable sale bullet strings (e.g. "2026 Chrome Marvel Wolverine /50 Gold Wave (Raw): ~$380 USD — PriceCharting").`
     : `For cards under £50 Mid, leave "rationale" empty and "comps" empty. If any card lands at £50+ Mid, include a concise "rationale" and "comps".`;
 
