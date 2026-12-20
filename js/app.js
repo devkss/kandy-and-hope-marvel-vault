@@ -1,10 +1,10 @@
 // ============================================================================
-// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.18)
+// Kandy & Hope's Marvel Card Vault — Main Application Engine (V1.19)
 // [DOC §2.1] Wrapped in an IIFE to keep global scope clean (zero dependencies).
 // See DESIGN.md at repository root — match any "[DOC §X.Y]" tag directly.
 // ============================================================================
 (function () {
-  const APP_VERSION = 'V1.18';
+  const APP_VERSION = 'V1.19';
   const ANIM_PREF_KEY = 'kh_vault_anim_paused_v1';
   const DISPLAY_STICKERS = {
     1: { src: 'assets/stickers/moon-girl-topps.png', alt: 'Moon Girl Topps comic sticker', cls: 'sticker-tall' },
@@ -48,14 +48,52 @@
     try { localStorage.setItem(GH_STORAGE_KEY, JSON.stringify(cfg)); } catch (_) {}
   }
 
+  const RECENT_UPLOAD_TTL_MS = 24 * 60 * 60 * 1000;
+  const SYNCED_IDB_TTL_MS = 10 * 60 * 1000;
+
   function loadRecentUploads() {
-    try { return JSON.parse(localStorage.getItem(RECENT_UPLOADS_KEY) || '{}'); } catch (_) { return {}; }
+    try {
+      const raw = JSON.parse(localStorage.getItem(RECENT_UPLOADS_KEY) || '{}');
+      const now = Date.now();
+      const pruned = {};
+      let changed = false;
+      Object.entries(raw || {}).forEach(([k, ts]) => {
+        if (typeof ts === 'number' && (now - ts) < RECENT_UPLOAD_TTL_MS) {
+          pruned[k] = ts;
+        } else {
+          changed = true;
+        }
+      });
+      if (changed) {
+        try { localStorage.setItem(RECENT_UPLOADS_KEY, JSON.stringify(pruned)); } catch (_) {}
+      }
+      return pruned;
+    } catch (_) { return {}; }
   }
 
   function markRecentUpload(path) {
     const map = loadRecentUploads();
     map[path] = Date.now();
     try { localStorage.setItem(RECENT_UPLOADS_KEY, JSON.stringify(map)); } catch (_) {}
+  }
+
+  function setSessionPhoto(cardId, blobOrUrl) {
+    const prev = state.sessionPhotos[cardId];
+    if (prev && typeof prev === 'string' && prev.startsWith('blob:')) {
+      URL.revokeObjectURL(prev);
+    }
+    state.sessionPhotos[cardId] = (blobOrUrl instanceof Blob)
+      ? URL.createObjectURL(blobOrUrl)
+      : blobOrUrl;
+    return state.sessionPhotos[cardId];
+  }
+
+  function clearSessionPhoto(cardId) {
+    const prev = state.sessionPhotos[cardId];
+    if (prev && typeof prev === 'string' && prev.startsWith('blob:')) {
+      URL.revokeObjectURL(prev);
+    }
+    delete state.sessionPhotos[cardId];
   }
 
   function loadLocalStatusOverrides() {
@@ -82,29 +120,42 @@
   }
 
   // Lightweight IndexedDB store so locally-added card photos survive page refreshes offline
-  // [DOC §5.2] IndexedDB Offline Photo Blob Store (survives offline page refreshes)
+  // [DOC §5.2] IndexedDB Offline Photo Blob Store (cached handle + auto-eviction of synced blobs)
+  let localPhotoDbPromise = null;
+
   function openLocalPhotoDB() {
-    return new Promise((resolve, reject) => {
-      if (!window.indexedDB) return resolve(null);
-      const req = indexedDB.open(LOCAL_PHOTO_DB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(LOCAL_PHOTO_STORE)) {
-          db.createObjectStore(LOCAL_PHOTO_STORE);
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
+    if (!window.indexedDB) return Promise.resolve(null);
+    if (!localPhotoDbPromise) {
+      localPhotoDbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open(LOCAL_PHOTO_DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(LOCAL_PHOTO_STORE)) {
+            db.createObjectStore(LOCAL_PHOTO_STORE);
+          }
+        };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onclose = () => { localPhotoDbPromise = null; };
+          resolve(db);
+        };
+        req.onerror = () => {
+          localPhotoDbPromise = null;
+          reject(req.error);
+        };
+      });
+    }
+    return localPhotoDbPromise;
   }
 
-  async function saveLocalPhotoBlob(cardId, blob) {
+  async function saveLocalPhotoBlob(cardId, blob, syncedAt = null) {
     try {
       const db = await openLocalPhotoDB();
       if (!db) return;
+      const record = { blob, syncedAt };
       await new Promise((resolve, reject) => {
         const tx = db.transaction(LOCAL_PHOTO_STORE, 'readwrite');
-        tx.objectStore(LOCAL_PHOTO_STORE).put(blob, cardId);
+        tx.objectStore(LOCAL_PHOTO_STORE).put(record, cardId);
         tx.oncomplete = resolve;
         tx.onerror = () => reject(tx.error);
       });
@@ -124,7 +175,7 @@
     } catch (_) {}
   }
 
-  async function hydrateLocalPhotoBlobs() {
+  async function hydrateLocalPhotoBlobs(opts = {}) {
     try {
       const db = await openLocalPhotoDB();
       if (!db) return;
@@ -144,15 +195,46 @@
         };
         curReq.onerror = () => resolve(out);
       });
+
+      const now = Date.now();
+      const remoteCustomIds = new Set((state.remoteCustomStore.cards || []).map(c => c && c.id).filter(Boolean));
+      const cardsById = new Map(CARDS.map(c => [c.id, c]));
+      const staleIds = [];
       let hydrated = 0;
-      entries.forEach(([cardId, blob]) => {
-        if (blob instanceof Blob && !state.sessionPhotos[cardId]) {
-          state.sessionPhotos[cardId] = URL.createObjectURL(blob);
+
+      entries.forEach(([cardId, rawVal]) => {
+        const isStructured = rawVal && !(rawVal instanceof Blob) && rawVal.blob instanceof Blob;
+        const blob = isStructured ? rawVal.blob : (rawVal instanceof Blob ? rawVal : null);
+        const syncedAt = isStructured ? rawVal.syncedAt : null;
+        if (!blob) {
+          staleIds.push(cardId);
+          return;
+        }
+        // Evict GitHub-synced blobs once well past the deploy window
+        if (syncedAt && (now - syncedAt) > SYNCED_IDB_TTL_MS) {
+          staleIds.push(cardId);
+          return;
+        }
+        // Evict legacy V1.18 raw Blobs whose card is already live on remote GitHub/Cloudflare
+        if (!isStructured && state.remoteCustomLoaded && remoteCustomIds.has(cardId)) {
+          const card = cardsById.get(cardId);
+          const recentTs = card ? state.recentUploads[card.recommendedPath] : 0;
+          if (!recentTs || (now - recentTs) > SYNCED_IDB_TTL_MS) {
+            staleIds.push(cardId);
+            return;
+          }
+        }
+        if (!state.sessionPhotos[cardId]) {
+          setSessionPhoto(cardId, blob);
           state.realPhotoLoaded[cardId] = true;
           hydrated++;
         }
       });
-      if (hydrated > 0) {
+
+      if (staleIds.length > 0) {
+        staleIds.forEach(id => { deleteLocalPhotoBlob(id); });
+      }
+      if (hydrated > 0 && !opts.skipRender) {
         renderActiveTab();
         updatePhotoCounter();
       }
@@ -365,12 +447,12 @@
   }
 
   // Pull live js/collection-status.json on boot so status updates saved to GitHub sync across devices
-  async function loadRemoteStatusOverrides() {
+  async function loadRemoteStatusOverrides(opts = {}) {
     try {
       const res = await fetch(`js/collection-status.json?v=${Date.now()}`, { cache: 'no-store' });
-      if (!res.ok) return;
+      if (!res.ok) return false;
       const remote = await res.json();
-      if (!remote || typeof remote !== 'object') return;
+      if (!remote || typeof remote !== 'object') return false;
       state.remoteStatusOverrides = remote;
       state.remoteStatusLoaded = true;
 
@@ -378,9 +460,11 @@
       if (!hasGitHubEditPermissions()) {
         state.statusOverrides = { ...remote };
         saveLocalStatusOverrides(state.statusOverrides);
-        renderActiveTab();
-        updateDriftIndicatorUI();
-        return;
+        if (!opts.skipRender) {
+          renderActiveTab();
+          updateDriftIndicatorUI();
+        }
+        return true;
       }
 
       // GitHub-connected browser: merge newer local edits, but prune redundant entries that match both remote & base
@@ -400,18 +484,22 @@
 
       state.statusOverrides = merged;
       saveLocalStatusOverrides(merged);
-      renderActiveTab();
-      updateDriftIndicatorUI();
+      if (!opts.skipRender) {
+        renderActiveTab();
+        updateDriftIndicatorUI();
+      }
+      return true;
     } catch (_) {
       // Offline / file:// open — keep localStorage overrides
+      return false;
     }
   }
 
   // Pull live js/custom-cards.json on boot so added cards saved to GitHub sync across devices
-  async function loadRemoteCustomCards() {
+  async function loadRemoteCustomCards(opts = {}) {
     try {
       const res = await fetch(`js/custom-cards.json?v=${Date.now()}`, { cache: 'no-store' });
-      if (!res.ok) return;
+      if (!res.ok) return false;
       const raw = await res.json();
       const remoteCards = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.cards) ? raw.cards : []);
       const remoteDeleted = Array.isArray(raw && raw.deletedIds) ? raw.deletedIds : [];
@@ -427,9 +515,11 @@
         };
         saveLocalCustomStore(state.customStore);
         syncCardsArray();
-        renderActiveTab();
-        updateDriftIndicatorUI();
-        return;
+        if (!opts.skipRender) {
+          renderActiveTab();
+          updateDriftIndicatorUI();
+        }
+        return true;
       }
 
       const allDeleted = new Set([...remoteDeleted, ...(state.customStore.deletedIds || [])]);
@@ -451,10 +541,14 @@
       };
       saveLocalCustomStore(state.customStore);
       syncCardsArray();
-      renderActiveTab();
-      updateDriftIndicatorUI();
+      if (!opts.skipRender) {
+        renderActiveTab();
+        updateDriftIndicatorUI();
+      }
+      return true;
     } catch (_) {
       // Offline / file:// or js/custom-cards.json not yet created — keep localStorage custom cards
+      return false;
     }
   }
 
@@ -578,7 +672,7 @@
       const img = new Image();
       img.onload = () => {
         try {
-          const maxDim = optimise ? 1200 : 2400;
+          const maxDim = optimise ? 1000 : 1600;
           let w = img.naturalWidth || img.width;
           let h = img.naturalHeight || img.height;
           if (Math.max(w, h) > maxDim) {
@@ -593,7 +687,7 @@
           ctx.fillStyle = '#0f172a';
           ctx.fillRect(0, 0, w, h);
           ctx.drawImage(img, 0, 0, w, h);
-          const quality = optimise ? 0.88 : 0.95;
+          const quality = optimise ? 0.82 : 0.90;
           canvas.toBlob((outBlob) => {
             URL.revokeObjectURL(url);
             if (!outBlob) return reject(new Error('Could not encode JPEG'));
@@ -621,15 +715,22 @@
 
   function utf8ToBase64(str) {
     const bytes = new TextEncoder().encode(str);
+    const chunkSize = 0x8000;
     let bin = '';
-    bytes.forEach(b => { bin += String.fromCharCode(b); });
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
     return btoa(bin);
   }
 
   // In-memory SHA cache & per-file write queue to eliminate 409 SHA conflicts
-  // [DOC §6.2] Prevents stale browser 60s HTTP cache & rapid back-to-back save collisions
+  // [DOC §6.2] Prevents stale browser 60s HTTP cache, >1 MB GET 403 cliff & rapid save collisions
   const ghKnownShas = {};
   const ghWriteQueues = {};
+
+  function getShaCacheKey(owner, repo, branch, repoFilePath) {
+    return `${owner}/${repo}/${branch}:${repoFilePath}`;
+  }
 
   function enqueueGitHubWrite(repoFilePath, taskFn) {
     const prev = ghWriteQueues[repoFilePath] || Promise.resolve();
@@ -638,14 +739,52 @@
     return run;
   }
 
+  // Size-safe SHA lookup: reads parent directory listing (or Git Tree if >1000 entries) so files >1 MB never hit Contents GET 403 too_large
+  async function fetchGitHubFileSha(owner, repo, targetBranch, repoFilePath, headers) {
+    const parts = repoFilePath.split('/').filter(Boolean);
+    const fileName = parts[parts.length - 1];
+    const parentParts = parts.slice(0, -1);
+    const encodedParent = parentParts.map(encodeURIComponent).join('/');
+    const dirUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents${encodedParent ? '/' + encodedParent : ''}?ref=${encodeURIComponent(targetBranch)}`;
+
+    const dirRes = await fetch(dirUrl, { headers, cache: 'no-store' });
+    if (dirRes.status === 404) return null;
+    if (dirRes.status === 200) {
+      const items = await dirRes.json();
+      if (Array.isArray(items)) {
+        const match = items.find(it => it && (it.path === repoFilePath || it.name === fileName));
+        if (match && match.sha) return match.sha;
+        // GitHub directory listings cap at 1,000 items; only fall back to Git Trees if capped
+        if (items.length < 1000) return null;
+      }
+    }
+
+    // Fallback: Git Trees API handles arbitrarily large directories & files up to 100 MB
+    const treeSpec = parentParts.length ? `${targetBranch}:${parentParts.join('/')}` : targetBranch;
+    const treeUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(treeSpec)}`;
+    const treeRes = await fetch(treeUrl, { headers, cache: 'no-store' });
+    if (treeRes.status === 404) return null;
+    if (treeRes.status === 200) {
+      const treeData = await treeRes.json();
+      if (treeData && Array.isArray(treeData.tree)) {
+        const hit = treeData.tree.find(it => it && it.path === fileName);
+        return (hit && hit.sha) ? hit.sha : null;
+      }
+    }
+
+    const errBody = await dirRes.json().catch(() => ({}));
+    throw new Error(errBody.message || `GitHub check failed (${dirRes.status})`);
+  }
+
   // Upload/Overwrite a file directly in GitHub via REST Contents API
-  // [DOC §6.2] GitHub REST Contents API (cache: 'no-store' SHA check + 409 auto-retry + write queue)
+  // [DOC §6.2] GitHub REST Contents API (size-safe SHA lookup + 409 auto-retry + write queue)
   async function uploadToGitHub(repoFilePath, base64Content, commitMessage) {
     return enqueueGitHubWrite(repoFilePath, async () => {
       const { owner, repo, branch, token } = state.gh;
       if (!token || !owner || !repo) throw new Error('NOT_CONFIGURED');
 
       const targetBranch = branch || 'main';
+      const shaKey = getShaCacheKey(owner, repo, targetBranch, repoFilePath);
       const encodedPath = repoFilePath.split('/').map(encodeURIComponent).join('/');
       const apiBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`;
       const headers = {
@@ -654,32 +793,18 @@
         'X-GitHub-Api-Version': '2022-11-28'
       };
 
-      const fetchLiveSha = async () => {
-        const checkRes = await fetch(`${apiBase}?ref=${encodeURIComponent(targetBranch)}`, {
-          headers,
-          cache: 'no-store'
-        });
-        if (checkRes.status === 200) {
-          const existingData = await checkRes.json();
-          return existingData.sha || null;
-        }
-        if (checkRes.status === 404) return null;
-        const errBody = await checkRes.json().catch(() => ({}));
-        throw new Error(errBody.message || `GitHub check failed (${checkRes.status})`);
-      };
-
       const maxAttempts = 3;
       let lastError = null;
       let preferKnownSha = true;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         let existingSha = null;
-        const known = ghKnownShas[repoFilePath] || null;
+        const known = ghKnownShas[shaKey] || null;
         if (attempt === 1 && preferKnownSha && known) {
           // Use the exact SHA returned by our most recent successful PUT on this file
           existingSha = known;
         } else {
-          existingSha = await fetchLiveSha();
+          existingSha = await fetchGitHubFileSha(owner, repo, targetBranch, repoFilePath, headers);
         }
 
         const payload = {
@@ -699,7 +824,7 @@
         if (putRes.ok) {
           const putData = await putRes.json();
           if (putData && putData.content && putData.content.sha) {
-            ghKnownShas[repoFilePath] = putData.content.sha;
+            ghKnownShas[shaKey] = putData.content.sha;
           }
           return putData;
         }
@@ -711,7 +836,7 @@
 
         if (isShaConflict && attempt < maxAttempts) {
           // Clear stale SHA memory, pause briefly for GitHub edge propagation, then re-fetch live SHA
-          delete ghKnownShas[repoFilePath];
+          delete ghKnownShas[shaKey];
           preferKnownSha = false;
           await new Promise(r => setTimeout(r, 350 * attempt));
           continue;
@@ -725,7 +850,7 @@
 
   async function saveStatusOverridesToGitHub(commitMsg) {
     const cleanMap = getCleanedStatusMapForGitHub(state.statusOverrides);
-    const jsonText = JSON.stringify(cleanMap, null, 2) + '\n';
+    const jsonText = JSON.stringify(cleanMap) + '\n';
     const result = await uploadToGitHub('js/collection-status.json', utf8ToBase64(jsonText), commitMsg);
     state.statusOverrides = { ...cleanMap };
     state.remoteStatusOverrides = { ...cleanMap };
@@ -736,7 +861,7 @@
   }
 
   async function saveCustomCardsToGitHub(commitMsg) {
-    const jsonText = JSON.stringify(state.customStore, null, 2) + '\n';
+    const jsonText = JSON.stringify(state.customStore) + '\n';
     const result = await uploadToGitHub('js/custom-cards.json', utf8ToBase64(jsonText), commitMsg);
     state.remoteCustomStore = {
       cards: [...(state.customStore.cards || [])],
@@ -764,33 +889,32 @@
   }
 
   async function deleteFromGitHubIfExists(repoFilePath, commitMessage) {
-    const { owner, repo, branch, token } = state.gh;
-    if (!token || !owner || !repo) return;
-    const encodedPath = repoFilePath.split('/').map(encodeURIComponent).join('/');
-    const apiBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`;
-    const headers = {
-      'Authorization': `Bearer ${token.trim()}`,
-      'Accept': 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28'
-    };
-    const checkRes = await fetch(`${apiBase}?ref=${encodeURIComponent(branch || 'main')}`, {
-      headers,
-      cache: 'no-store'
+    return enqueueGitHubWrite(repoFilePath, async () => {
+      const { owner, repo, branch, token } = state.gh;
+      if (!token || !owner || !repo) return;
+      const targetBranch = branch || 'main';
+      const shaKey = getShaCacheKey(owner, repo, targetBranch, repoFilePath);
+      const encodedPath = repoFilePath.split('/').map(encodeURIComponent).join('/');
+      const apiBase = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodedPath}`;
+      const headers = {
+        'Authorization': `Bearer ${token.trim()}`,
+        'Accept': 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28'
+      };
+      const sha = await fetchGitHubFileSha(owner, repo, targetBranch, repoFilePath, headers);
+      if (!sha) return;
+      const delRes = await fetch(apiBase, {
+        method: 'DELETE',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: commitMessage,
+          sha,
+          branch: targetBranch
+        }),
+        cache: 'no-store'
+      });
+      if (delRes.ok) delete ghKnownShas[shaKey];
     });
-    if (checkRes.status !== 200) return;
-    const existingData = await checkRes.json();
-    if (!existingData || !existingData.sha) return;
-    const delRes = await fetch(apiBase, {
-      method: 'DELETE',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        message: commitMessage,
-        sha: existingData.sha,
-        branch: branch || 'main'
-      }),
-      cache: 'no-store'
-    });
-    if (delRes.ok) delete ghKnownShas[repoFilePath];
   }
 
   // Save Blob locally with exact required filename
@@ -897,46 +1021,50 @@
   }
 
   // Hero Photo / Animated GIF auto-loader & uploader
-  // [DOC §6.3] Hero Photo / Animated GIF Waterfall Loader & Dual-Format Uploader
+  // [DOC §6.3] Hero Photo / Animated GIF Loader & Dual-Format Uploader
   function initHeroPhoto() {
     const img = document.getElementById('hero-photo');
+    const changeBtn = document.getElementById('hero-photo-change-btn');
+    if (changeBtn) {
+      changeBtn.addEventListener('click', () => {
+        document.getElementById('hero-photo-input').click();
+      });
+    }
     const gifTs = state.recentUploads['assets/photos/kandy-and-hope.gif'];
     const jpgTs = state.recentUploads['assets/photos/kandy-and-hope.jpg'];
     const gifUrl = `assets/photos/kandy-and-hope.gif${gifTs ? `?v=${gifTs}` : ''}`;
     const jpgUrl = `assets/photos/kandy-and-hope.jpg${jpgTs ? `?v=${jpgTs}` : ''}`;
 
-    const candidates = [
-      { url: gifUrl, isGif: true },
-      { url: jpgUrl, isGif: false },
-      { url: 'assets/photos/kandy-and-hope.jpeg', isGif: false },
-      { url: 'assets/photos/kandy-and-hope.png', isGif: false },
-      { url: 'assets/photos/kandy-and-hope.webp', isGif: false },
-      { url: 'assets/photos/kandy-and-hope.svg', isGif: false }
-    ];
-    let idx = 0;
-    function tryNext() {
-      if (idx >= candidates.length) return;
-      const cand = candidates[idx++];
-      img.onload = () => {
-        if (cand.isGif) {
-          img.classList.add('vault-anim-gif');
-          img.dataset.gif = gifUrl;
-          img.dataset.poster = jpgUrl;
-          if (state.animationsPaused) syncAnimationsState();
-        } else {
-          img.classList.remove('vault-anim-gif');
-          delete img.dataset.gif;
-          delete img.dataset.poster;
+    img.classList.add('vault-anim-gif');
+    img.dataset.gif = gifUrl;
+    img.dataset.poster = jpgUrl;
+    if (jpgTs && img.getAttribute('src') !== jpgUrl) {
+      img.src = jpgUrl;
+    }
+
+    // Upgrade to animated hero GIF only when animations are enabled (avoids 770 KB fetch when paused)
+    if (!state.animationsPaused) {
+      const probe = new Image();
+      probe.onload = () => {
+        if (!state.stagedHeroPhoto && !state.animationsPaused) {
+          img.src = gifUrl;
         }
       };
-      img.src = cand.url;
+      probe.onerror = () => {
+        img.classList.remove('vault-anim-gif');
+        delete img.dataset.gif;
+        delete img.dataset.poster;
+        img.src = jpgUrl;
+      };
+      probe.src = gifUrl;
     }
-    img.onerror = tryNext;
-    tryNext();
 
     document.getElementById('hero-photo-input').addEventListener('change', (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
+      if (state.stagedHeroPhoto && state.stagedHeroPhoto.previewUrl) {
+        URL.revokeObjectURL(state.stagedHeroPhoto.previewUrl);
+      }
       const previewUrl = URL.createObjectURL(file);
       img.onerror = null;
       img.onload = null;
@@ -1010,8 +1138,8 @@
         state.stagedHeroPhoto = null;
         showToast(
           isGif
-            ? '✅ Animated hero GIF saved to GitHub! Live site refreshes in ~45s.'
-            : '✅ Kandy & Hope photo saved to GitHub! Live site refreshes in ~45s.'
+            ? '✅ Animated hero GIF saved to GitHub! Live site updates in ~30s.'
+            : '✅ Kandy & Hope photo saved to GitHub! Live site updates in ~30s.'
         );
         burstConfetti();
       } catch (err) {
@@ -1040,6 +1168,17 @@
     });
   }
 
+  function parseGrade(grade) {
+    if (!grade) return null;
+    const str = String(grade).trim();
+    if (!str) return null;
+    const brand = /^PSA\b/i.test(str) ? 'PSA' : 'ACE';
+    const scoreMatch = str.match(/\b(10|9\.5|9|8\.5|8|7)\b/);
+    const score = scoreMatch ? scoreMatch[1] : (str.includes('10') ? '10' : '9');
+    const tierClass = score === '10' ? 'ace-10' : 'ace-9';
+    return { brand, score, tierClass, label: `${brand} ${score}` };
+  }
+
   // Update Hero KPI Stats & Tab Counts dynamically (ZERO money references!)
   function renderHeroStats() {
     const ownedCards = CARDS.filter(c => !isCardMissing(c));
@@ -1049,14 +1188,24 @@
     const kandyChromeOwned = kandyOwned.filter(c => c.display === 3 || CHROME_INSERT_IDS.has(c.display));
     const kandyNeonOwned = kandyOwned.filter(c => c.display === 5 || NEON_INSERT_IDS.has(c.display));
     const kandySapphireOwned = kandyOwned.filter(c => c.display === 7 || SAPPHIRE_INSERT_IDS.has(c.display));
-    const ace10 = ownedCards.filter(c => c.grade && c.grade.includes('10')).length;
-    const ace9 = ownedCards.filter(c => c.grade && c.grade.includes('9')).length;
+    const slabCounts = { 'ACE 10': 0, 'ACE 9': 0, 'PSA 10': 0, 'PSA 9': 0 };
+    let totalSlabs = 0;
+    ownedCards.forEach(c => {
+      const g = parseGrade(c.grade);
+      if (g) {
+        totalSlabs++;
+        slabCounts[g.label] = (slabCounts[g.label] || 0) + 1;
+      }
+    });
+    const slabParts = Object.entries(slabCounts)
+      .filter(([, n]) => n > 0)
+      .map(([lbl, n]) => `${n}× ${lbl}`);
     const ultraRare = ownedCards.filter(c => (c.printRun && c.printRun <= 10) || c.tags.includes('Case Hit')).length;
 
     document.getElementById('stat-total-cards').textContent = ownedCards.length;
     document.getElementById('stat-total-sub').textContent = `${hopeOwned.length} Hope · ${kandyOwned.length} Kandy (+${missingCards.length} tracked)`;
-    document.getElementById('stat-slabs').textContent = ace10 + ace9;
-    document.getElementById('stat-slabs-sub').textContent = `${ace10}× ACE 10 · ${ace9}× ACE 9`;
+    document.getElementById('stat-slabs').textContent = totalSlabs;
+    document.getElementById('stat-slabs-sub').textContent = slabParts.length ? slabParts.join(' · ') : '0 graded slabs';
     document.getElementById('stat-ultra').textContent = ultraRare;
 
     const hopeTabBtn = document.getElementById('tab-btn-hope');
@@ -1072,9 +1221,15 @@
     if (sapphireTabBtn) sapphireTabBtn.textContent = `💎 Kandy's Sapphire Vault (${kandySapphireOwned.length})`;
   }
 
-  function escSvg(str) {
-    return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  function escHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
+  const escSvg = escHtml;
 
   function generateCustomCardSvgUri(card) {
     const isLand = card.orientation === 'landscape';
@@ -1109,7 +1264,28 @@
   }
 
   // Smart Image Resolver per Card
-  // [DOC §6.3] Smart Card Image Fallback Waterfall (Session/IDB -> .jpg -> .webp -> SVG)
+  // [DOC §6.3] Smart Card Image Loader (Session/IDB -> .jpg + negative cache -> SVG fallback; eliminates 4x 404 waterfall)
+  const failedCardImageUrls = new Set();
+  let photoCounterTimer = null;
+
+  function clearFailedImageCacheForCard(card) {
+    if (!card) return;
+    const base = `assets/cards/${card.folder}/${card.baseFilename}.jpg`;
+    for (const url of [...failedCardImageUrls]) {
+      if (url === base || url.startsWith(`${base}?`)) {
+        failedCardImageUrls.delete(url);
+      }
+    }
+  }
+
+  function schedulePhotoCounterUpdate() {
+    if (photoCounterTimer) return;
+    photoCounterTimer = setTimeout(() => {
+      photoCounterTimer = null;
+      updatePhotoCounter();
+    }, 120);
+  }
+
   function attachSmartImage(imgEl, card, tileEl) {
     if (state.sessionPhotos[card.id]) {
       imgEl.onload = null;
@@ -1122,30 +1298,36 @@
     const base = `assets/cards/${card.folder}/${card.baseFilename}`;
     const ts = state.recentUploads[card.recommendedPath];
     const qs = ts ? `?v=${ts}` : '';
+    const jpgUrl = `${base}.jpg${qs}`;
     const fallbackUrl = isCardMissing(card)
       ? 'assets/cards/missing-card-icon.svg'
-      : (card.placeholderSvg || generateCustomCardSvgUri(card));
+      : generateCustomCardSvgUri(card);
 
-    const candidates = [
-      { url: `${base}.jpg${qs}`, isReal: true },
-      { url: `${base}.jpeg`, isReal: true },
-      { url: `${base}.png`, isReal: true },
-      { url: `${base}.webp`, isReal: true },
-      { url: fallbackUrl, isReal: false }
-    ];
-    let idx = 0;
-    function loadNext() {
-      if (idx >= candidates.length) return;
-      const cand = candidates[idx++];
-      imgEl.onload = () => {
-        state.realPhotoLoaded[card.id] = cand.isReal;
-        if (tileEl) tileEl.classList.toggle('has-real-photo', cand.isReal);
-        updatePhotoCounter();
-      };
-      imgEl.onerror = loadNext;
-      imgEl.src = cand.url;
+    if (failedCardImageUrls.has(jpgUrl)) {
+      imgEl.onload = null;
+      imgEl.onerror = null;
+      imgEl.src = fallbackUrl;
+      state.realPhotoLoaded[card.id] = false;
+      if (tileEl) tileEl.classList.remove('has-real-photo');
+      return;
     }
-    loadNext();
+
+    imgEl.onload = () => {
+      state.realPhotoLoaded[card.id] = true;
+      if (tileEl) tileEl.classList.add('has-real-photo');
+      schedulePhotoCounterUpdate();
+    };
+    imgEl.onerror = () => {
+      failedCardImageUrls.add(jpgUrl);
+      imgEl.onload = () => {
+        state.realPhotoLoaded[card.id] = false;
+        if (tileEl) tileEl.classList.remove('has-real-photo');
+        schedulePhotoCounterUpdate();
+      };
+      imgEl.onerror = null;
+      imgEl.src = fallbackUrl;
+    };
+    imgEl.src = jpgUrl;
   }
 
   function updatePhotoCounter() {
@@ -1167,16 +1349,17 @@
       (missing ? ' is-missing' : '');
     tile.dataset.cardId = card.id;
 
-    const isSlab = !missing && Boolean(card.grade);
-    const slabTier = isSlab ? (card.grade.includes('10') ? 'ace-10' : 'ace-9') : '';
+    const gradeInfo = !missing ? parseGrade(card.grade) : null;
+    const isSlab = Boolean(gradeInfo);
+    const slabTier = isSlab ? gradeInfo.tierClass : '';
     const slabClass = isSlab ? `is-slab ${slabTier}` : '';
 
     const cornerBadgeHTML = missing
       ? '<span class="missing-badge">MISSING</span>'
       : (isSlab ? `
           <span class="ace-floating-badge ${slabTier}">
-            <span>ACE</span>
-            <span class="grade-num">${card.grade.includes('10') ? '10' : '9'}</span>
+            <span>${escHtml(gradeInfo.brand)}</span>
+            <span class="grade-num">${escHtml(gradeInfo.score)}</span>
           </span>` : '');
 
     const specialEmoji = missing ? '' :
@@ -1204,17 +1387,17 @@
           <div class="card-img-wrap">
             ${cornerBadgeHTML}
             <span class="real-photo-dot">✓ Photo</span>
-            <img alt="${card.character} - ${card.parallel}" loading="lazy"/>
+            <img alt="${escHtml(card.character)} - ${escHtml(card.parallel)}" loading="lazy" decoding="async"/>
             <div class="holo-glare"></div>
           </div>
         </div>
       </div>
       <div class="card-caption">
-        <div class="card-char" title="${card.character}">${specialEmoji}${card.character}</div>
-        <div class="card-par" title="${subtitleLine}">${subtitleLine}</div>
+        <div class="card-char" title="${escHtml(card.character)}">${specialEmoji}${escHtml(card.character)}</div>
+        <div class="card-par" title="${escHtml(subtitleLine)}">${escHtml(subtitleLine)}</div>
         <div class="card-meta-row">
-          <span class="card-num-chip" title="Card ${cardNumberLeft}">${cardNumberLeft}</span>
-          <span class="${rightChipClasses}" title="${numberedRight}">${numberedRight}</span>
+          <span class="card-num-chip" title="Card ${escHtml(cardNumberLeft)}">${escHtml(cardNumberLeft)}</span>
+          <span class="${rightChipClasses}" title="${escHtml(numberedRight)}">${escHtml(numberedRight)}</span>
         </div>
       </div>
     `;
@@ -1254,7 +1437,7 @@
     sec.className = `bio-accordion ${bio.accentClass || ''}` + (isOpen ? ' is-open' : '');
 
     const triggerStickerHTML = bio.sticker
-      ? `<img src="${bio.sticker}" alt="${bio.stickerAlt || bio.title}" class="comic-sticker bio-trigger-sticker" loading="lazy" />`
+      ? `<img src="${escHtml(bio.sticker)}" alt="${escHtml(bio.stickerAlt || bio.title)}" class="comic-sticker bio-trigger-sticker" loading="lazy" />`
       : '';
 
     sec.innerHTML = `
@@ -1263,13 +1446,13 @@
           <span class="bio-chevron" aria-hidden="true">▸</span>
           ${triggerStickerHTML}
           <div>
-            <span class="bio-eyebrow">${bio.eyebrow}</span>
-            <span class="bio-heading-title">${bio.title}</span>
-            <span class="bio-heading-sub">${bio.subtitle}</span>
+            <span class="bio-eyebrow">${escHtml(bio.eyebrow)}</span>
+            <span class="bio-heading-title">${escHtml(bio.title)}</span>
+            <span class="bio-heading-sub">${escHtml(bio.subtitle)}</span>
           </div>
         </div>
         <div class="bio-trigger-right">
-          <span class="bio-toggle-pill">${isOpen ? '📖 Hide Bio' : '📖 ' + bio.badgeText}</span>
+          <span class="bio-toggle-pill">${isOpen ? '📖 Hide Bio' : '📖 ' + escHtml(bio.badgeText)}</span>
         </div>
       </button>
       <div class="bio-body"></div>
@@ -1280,57 +1463,58 @@
     const pillEl = sec.querySelector('.bio-toggle-pill');
 
     function populateBioBody() {
-      const factsHTML = bio.facts.map(f => `
+      const factsHTML = (bio.facts || []).map(f => `
         <div class="bio-fact-card">
-          <span class="bio-fact-label">${f.label}</span>
-          <div class="bio-fact-value">${f.value}</div>
+          <span class="bio-fact-label">${escHtml(f.label)}</span>
+          <div class="bio-fact-value">${escHtml(f.value)}</div>
         </div>
       `).join('');
 
-      const originHTML = bio.originParagraphs.map(p => `<p>${p}</p>`).join('');
+      const originHTML = (bio.originParagraphs || []).map(p => `<p>${p}</p>`).join('');
 
-      const creatorsHTML = bio.creators.map(cr => `
+      const creatorsHTML = (bio.creators || []).map(cr => `
         <div class="bio-creator-card">
-          <div class="bio-creator-name">${cr.name}</div>
-          <div class="bio-creator-role">${cr.role}</div>
-          <p class="bio-creator-detail">${cr.detail}</p>
+          <div class="bio-creator-name">${escHtml(cr.name)}</div>
+          <div class="bio-creator-role">${escHtml(cr.role)}</div>
+          <p class="bio-creator-detail">${escHtml(cr.detail)}</p>
         </div>
       `).join('');
 
-      const issuesHTML = bio.seminalIssues.map(iss => `
+      const issuesHTML = (bio.seminalIssues || []).map(iss => `
         <div class="bio-issue-card">
           <div class="bio-issue-top">
-            <span class="bio-issue-code">${iss.issue}</span>
-            <span class="bio-issue-date">${iss.date}</span>
+            <span class="bio-issue-code">${escHtml(iss.issue)}</span>
+            <span class="bio-issue-date">${escHtml(iss.date)}</span>
           </div>
-          <div class="bio-issue-title">${iss.title}</div>
-          <p class="bio-issue-detail">${iss.detail}</p>
+          <div class="bio-issue-title">${escHtml(iss.title)}</div>
+          <p class="bio-issue-detail">${escHtml(iss.detail)}</p>
         </div>
       `).join('');
 
-      const alliesHTML = bio.interactions.allies.map(a =>
-        `<li><strong>${a.name}:</strong> ${a.note}</li>`
+      const interactions = bio.interactions || {};
+      const alliesHTML = (interactions.allies || []).map(a =>
+        `<li><strong>${escHtml(a.name)}:</strong> ${escHtml(a.note)}</li>`
       ).join('');
 
-      const villainsHTML = bio.interactions.villains.map(v =>
-        `<li><strong>${v.name}:</strong> ${v.note}</li>`
+      const villainsHTML = (interactions.villains || []).map(v =>
+        `<li><strong>${escHtml(v.name)}:</strong> ${escHtml(v.note)}</li>`
       ).join('');
 
-      const storiesHTML = bio.bestStoriesAndArt.map(st => `
+      const storiesHTML = (bio.bestStoriesAndArt || []).map(st => `
         <div class="bio-story-card">
-          <h5>${st.title}</h5>
-          <p>${st.detail}</p>
+          <h5>${escHtml(st.title)}</h5>
+          <p>${escHtml(st.detail)}</p>
         </div>
       `).join('');
 
       const spotlightHTML = bio.spotlightSticker
         ? `<div class="bio-spotlight-row">
-             <blockquote class="bio-quote">${bio.leadQuote}</blockquote>
+             <blockquote class="bio-quote">${escHtml(bio.leadQuote)}</blockquote>
              <div class="bio-spotlight-art">
-               <img src="${bio.spotlightSticker}" alt="${bio.spotlightStickerAlt || bio.title}" class="comic-sticker bio-spotlight-sticker" loading="lazy" />
+               <img src="${escHtml(bio.spotlightSticker)}" alt="${escHtml(bio.spotlightStickerAlt || bio.title)}" class="comic-sticker bio-spotlight-sticker" loading="lazy" />
              </div>
            </div>`
-        : `<blockquote class="bio-quote">${bio.leadQuote}</blockquote>`;
+        : `<blockquote class="bio-quote">${escHtml(bio.leadQuote)}</blockquote>`;
 
       bodyEl.innerHTML = `
         ${spotlightHTML}
@@ -1559,8 +1743,8 @@
         grpWrap.innerHTML = `
           <div class="set-char-header">
             <div class="set-char-title">
-              <span class="pill ${isSapphire ? 'pill-cyan' : 'pill-pink'}">${grp.set}</span>
-              <span>${grp.character}</span>
+              <span class="pill ${isSapphire ? 'pill-cyan' : 'pill-pink'}">${escHtml(grp.set)}</span>
+              <span>${escHtml(grp.character)}</span>
             </div>
             <div class="display-badges">
               <span class="pill">${grp.cards.length} Card${grp.cards.length === 1 ? '' : 's'}</span>
@@ -2091,8 +2275,9 @@
       const { low, high } = getCardValBounds(c);
       const mid = Math.round((low + high) / 2);
 
-      const gradeHTML = c.grade
-        ? `<span class="val-grade-pill ${c.grade.includes('9') ? 'ace-9' : ''}">${c.grade.replace(' Gem Mint', '').replace(' Mint', '')}</span>`
+      const gradeInfo = parseGrade(c.grade);
+      const gradeHTML = gradeInfo
+        ? `<span class="val-grade-pill ${gradeInfo.score === '9' ? 'ace-9' : ''}">${escHtml(gradeInfo.label)}</span>`
         : '';
 
       const tr = document.createElement('tr');
@@ -2100,17 +2285,17 @@
         <td><span class="rank-badge ${rankClass}">#${rank}</span></td>
         <td>
           <div class="val-card-cell">
-            <div class="val-thumb"><img alt="${c.character}" loading="lazy" /></div>
+            <div class="val-thumb"><img alt="${escHtml(c.character)}" loading="lazy" decoding="async" /></div>
             <div class="val-card-info">
-              <span class="val-card-name">${c.character}${c.artist ? ` <span style="font-weight:600;color:var(--text-muted);font-size:0.78rem;">(${c.artist})</span>` : ''}</span>
-              <span class="val-card-sub">${c.set} · ${c.parallel}</span>
+              <span class="val-card-name">${escHtml(c.character)}${c.artist ? ` <span style="font-weight:600;color:var(--text-muted);font-size:0.78rem;">(${escHtml(c.artist)})</span>` : ''}</span>
+              <span class="val-card-sub">${escHtml(c.set)} · ${escHtml(c.parallel)}</span>
             </div>
           </div>
         </td>
-        <td><span class="pill ${c.owner === 'Hope' ? 'pill-pink' : 'pill-cyan'}">${c.owner}</span></td>
+        <td><span class="pill ${c.owner === 'Hope' ? 'pill-pink' : 'pill-cyan'}">${escHtml(c.owner)}</span></td>
         <td>
           <div class="val-serial-stack">
-            <span class="serial-chip">${serial === 'Unnumbered' ? c.cardNum : serial}</span>
+            <span class="serial-chip">${escHtml(serial === 'Unnumbered' ? c.cardNum : serial)}</span>
             ${gradeHTML}
           </div>
         </td>
@@ -2135,6 +2320,10 @@
   let currentModalCard = null;
   let currentModalShowValue = false;
   let pendingModalMissingState = false;
+  let cardModalSession = 0;
+  let cardModalStageTimer = null;
+  let addModalSession = 0;
+  let addModalCloseTimer = null;
 
   function renderModalDetails(card) {
     const missing = isCardMissing(card);
@@ -2157,7 +2346,7 @@
       ['Subset / Artist', card.artist ? `${card.subset} · ${card.artist}` : card.subset]
     ];
     document.getElementById('modal-details').innerHTML = details.map(([k, v]) => `
-      <div class="detail-item"><span>${k}</span><strong>${v}</strong></div>
+      <div class="detail-item"><span>${escHtml(k)}</span><strong>${escHtml(v)}</strong></div>
     `).join('');
 
     // Apply/remove greyscale filter on modal preview immediately to match status!
@@ -2221,6 +2410,7 @@
 
   async function stageCardPhotoBlob(blob) {
     if (!currentModalCard || !blob) return;
+    const session = cardModalSession;
     const statusEl = document.getElementById('modal-upload-status');
     const sizeInfo = document.getElementById('staged-size-info');
     const optChecked = document.getElementById('opt-web-jpeg').checked;
@@ -2237,6 +2427,10 @@
 
     try {
       const processed = await processImageBlob(blob, optChecked);
+      if (cardModalSession !== session) {
+        URL.revokeObjectURL(previewUrl);
+        return;
+      }
       if (state.stagedCardPhoto && state.stagedCardPhoto.previewUrl) {
         URL.revokeObjectURL(state.stagedCardPhoto.previewUrl);
       }
@@ -2250,16 +2444,25 @@
       statusEl.textContent = 'Looks good? Confirm to save to GitHub or save locally!';
       statusEl.className = 'upload-status ok';
     } catch (err) {
-      statusEl.textContent = `Could not process image: ${err.message}`;
-      statusEl.className = 'upload-status err';
+      URL.revokeObjectURL(previewUrl);
+      if (cardModalSession === session) {
+        statusEl.textContent = `Could not process image: ${err.message}`;
+        statusEl.className = 'upload-status err';
+      }
     }
   }
 
   // [DOC §7.5] Card Inspector Modal, Status Toggle & Staged Photo Studio
   function openCardModal(card, showValueContext = false) {
+    cardModalSession++;
+    clearTimeout(cardModalStageTimer);
+    cardModalStageTimer = null;
     currentModalCard = card;
     currentModalShowValue = Boolean(showValueContext || state.activeTab === 'values');
     clearStagedCardPhoto(false);
+
+    const optWebJpeg = document.getElementById('opt-web-jpeg');
+    if (optWebJpeg) optWebJpeg.checked = true;
 
     const modal = document.getElementById('card-modal');
     const img = document.getElementById('modal-img');
@@ -2291,7 +2494,11 @@
   }
 
   function closeCardModal() {
+    cardModalSession++;
+    clearTimeout(cardModalStageTimer);
+    cardModalStageTimer = null;
     clearStagedCardPhoto(false);
+    currentModalCard = null;
     document.getElementById('card-modal').classList.remove('open');
   }
 
@@ -2308,9 +2515,10 @@
     } else {
       const serialInput = (document.getElementById('status-serial-input').value || '').trim();
       const finalSerial = serialInput || (card.printRun ? `/${card.printRun}` : 'Unnumbered');
-      // Preserve existing card valuation bounds unless explicitly edited in Estimated Values context
-      let valLow = card.valLow || 0;
-      let valHigh = card.valHigh || 0;
+      // Preserve existing effective valuation bounds unless explicitly edited in Estimated Values context
+      const existingBounds = getCardValBounds(card);
+      let valLow = existingBounds.low;
+      let valHigh = existingBounds.high;
       if (currentModalShowValue) {
         const valNum = Math.max(0, parseInt(document.getElementById('status-value-input').value || '0', 10) || 0);
         valLow = valNum;
@@ -2493,7 +2701,7 @@
         if (charHintEl) {
           charHintEl.hidden = false;
           charHintEl.className = 'field-validation-hint is-warn';
-          charHintEl.innerHTML = `<span>⚠️ Official ${normalizeCardNumInput(rawNum)}: <strong>${escSvg(officialHit.character)}</strong></span> <button type="button" class="btn-mini-fix" id="add-apply-official-char">Use Official</button>`;
+          charHintEl.innerHTML = `<span>⚠️ Official ${escHtml(normalizeCardNumInput(rawNum))}: <strong>${escHtml(officialHit.character)}</strong></span> <button type="button" class="btn-mini-fix" id="add-apply-official-char">Use Official</button>`;
           const fixBtn = document.getElementById('add-apply-official-char');
           if (fixBtn) {
             fixBtn.addEventListener('click', () => {
@@ -2515,7 +2723,7 @@
       } else if (charHintEl) {
         charHintEl.hidden = false;
         charHintEl.className = 'field-validation-hint is-info';
-        charHintEl.innerHTML = `<span>💡 Official ${normalizeCardNumInput(rawNum)}: <strong>${escSvg(officialHit.character)}</strong></span> <button type="button" class="btn-mini-fix" id="add-apply-official-char">Fill</button>`;
+        charHintEl.innerHTML = `<span>💡 Official ${escHtml(normalizeCardNumInput(rawNum))}: <strong>${escHtml(officialHit.character)}</strong></span> <button type="button" class="btn-mini-fix" id="add-apply-official-char">Fill</button>`;
         const fixBtn = document.getElementById('add-apply-official-char');
         if (fixBtn) {
           fixBtn.addEventListener('click', () => {
@@ -2615,7 +2823,7 @@
       pickSel.innerHTML = '<option value="">— Type manually or pick an existing card # to clone —</option>' +
         uniqueSlots.map(c => {
           const tag = c.artist ? ` (${c.artist})` : '';
-          return `<option value="${c.id}">${c.cardNum} — ${c.character}${tag}</option>`;
+          return `<option value="${escHtml(c.id)}">${escHtml(c.cardNum)} — ${escHtml(c.character)}${escHtml(tag)}</option>`;
         }).join('');
     } else {
       pickWrap.style.display = 'none';
@@ -2690,7 +2898,8 @@
     if (/^Neon (Green|Purple|Gold|Orange|Black|Red) Refractor$|^Chrome Neon Etch$/i.test(parallel)) {
       tags.push('Chrome Neon Etch');
     }
-    if (grade) tags.push(grade.includes('10') ? 'ACE 10' : 'ACE 9');
+    const parsedGrade = parseGrade(grade);
+    if (parsedGrade) tags.push(parsedGrade.label);
     if (finalPrintRun && finalPrintRun <= 10) tags.push('Ultra Rare', `/${finalPrintRun} Hit`);
     else if (finalPrintRun && finalPrintRun <= 25) tags.push('Low Numbered');
     else if (finalPrintRun === 50) tags.push('Gold /50');
@@ -2765,16 +2974,15 @@
     const gradeBadge = document.getElementById('add-preview-grade-badge');
 
     previewTile.classList.toggle('is-landscape', draft.orientation === 'landscape');
-    const isSlab = Boolean(draft.grade);
-    const slabTier = isSlab ? (draft.grade.includes('10') ? 'ace-10' : 'ace-9') : '';
+    const gradeInfo = parseGrade(draft.grade);
+    const isSlab = Boolean(gradeInfo);
+    const slabTier = isSlab ? gradeInfo.tierClass : '';
     preview3d.className = 'card-3d' + (isSlab ? ` is-slab ${slabTier}` : '');
 
     if (isSlab) {
       gradeBadge.style.display = 'inline-flex';
       gradeBadge.className = `ace-floating-badge ${slabTier}`;
-      const labelBrand = draft.grade.startsWith('PSA') ? 'PSA' : 'ACE';
-      const labelNum = draft.grade.includes('10') ? '10' : '9';
-      gradeBadge.innerHTML = `<span>${labelBrand}</span><span class="grade-num">${labelNum}</span>`;
+      gradeBadge.innerHTML = `<span>${escHtml(gradeInfo.brand)}</span><span class="grade-num">${escHtml(gradeInfo.score)}</span>`;
     } else {
       gradeBadge.style.display = 'none';
     }
@@ -2812,10 +3020,12 @@
 
   async function stageAddCardPhotoBlob(blob) {
     if (!blob) return;
+    const session = addModalSession;
     const metaEl = document.getElementById('add-photo-meta');
     metaEl.textContent = 'Optimising photo preview...';
     try {
       const processed = await processImageBlob(blob, true);
+      if (addModalSession !== session) return;
       if (state.stagedAddPhoto && state.stagedAddPhoto.previewUrl) {
         URL.revokeObjectURL(state.stagedAddPhoto.previewUrl);
       }
@@ -2829,7 +3039,9 @@
       metaEl.textContent = `✅ Photo ready · ${processed.width}×${processed.height}px (${fmtKB(processed.blob.size)})`;
       updateAddCardPreview();
     } catch (err) {
-      metaEl.textContent = `❌ Could not process image: ${err.message}`;
+      if (addModalSession === session) {
+        metaEl.textContent = `❌ Could not process image: ${err.message}`;
+      }
     }
   }
 
@@ -2838,6 +3050,10 @@
       openGHModal('Connect GitHub Sync with write permissions to add cards to the vault.');
       return;
     }
+
+    addModalSession++;
+    clearTimeout(addModalCloseTimer);
+    addModalCloseTimer = null;
 
     // Reset form cleanly
     document.getElementById('add-card-form').reset();
@@ -2862,6 +3078,9 @@
   }
 
   function closeAddCardModal() {
+    addModalSession++;
+    clearTimeout(addModalCloseTimer);
+    addModalCloseTimer = null;
     clearStagedAddPhoto();
     document.getElementById('add-card-modal').classList.remove('open');
   }
@@ -2891,6 +3110,8 @@
     }
 
     const newCard = buildCardObjectFromAddForm();
+    const session = addModalSession;
+    const stagedPhoto = state.stagedAddPhoto;
     const ghBtn = document.getElementById('add-save-gh-btn');
     const locBtn = document.getElementById('add-save-local-btn');
 
@@ -2898,24 +3119,24 @@
     locBtn.disabled = true;
 
     try {
-      // 1. If a photo was staged, handle local IndexedDB + optional GitHub upload
-      if (state.stagedAddPhoto) {
-        const keepUrl = URL.createObjectURL(state.stagedAddPhoto.outBlob);
-        state.sessionPhotos[newCard.id] = keepUrl;
-        state.realPhotoLoaded[newCard.id] = true;
-        await saveLocalPhotoBlob(newCard.id, state.stagedAddPhoto.outBlob);
-
+      // 1. If a photo was staged, upload to GitHub first (if requested) before persisting locally
+      if (stagedPhoto) {
         if (saveToGitHub) {
           st.textContent = `⏳ Uploading photo (${newCard.recommendedPath}) to GitHub...`;
           st.className = 'upload-status';
           await uploadToGitHub(
             newCard.recommendedPath,
-            state.stagedAddPhoto.outBase64,
+            stagedPhoto.outBase64,
             `Add card photo: ${newCard.character} (${newCard.cardNum} ${newCard.serial})`
           );
           markRecentUpload(newCard.recommendedPath);
           state.recentUploads = loadRecentUploads();
         }
+        setSessionPhoto(newCard.id, stagedPhoto.outBlob);
+        state.realPhotoLoaded[newCard.id] = true;
+        clearFailedImageCacheForCard(newCard);
+        // Tag GitHub-synced blobs with syncedAt so they auto-evict from IndexedDB once live on Cloudflare
+        await saveLocalPhotoBlob(newCard.id, stagedPhoto.outBlob, saveToGitHub ? Date.now() : null);
       }
 
       // 2. Append card to customStore WITHOUT touching any existing cards or empty slots!
@@ -2945,14 +3166,20 @@
       const msg = saveToGitHub
         ? `✅ Added ${newCard.character} (${newCard.cardNum} · ${newCard.serial}) & saved to GitHub!`
         : `💾 Added ${newCard.character} (${newCard.cardNum} · ${newCard.serial}) locally!`;
-      st.textContent = msg;
-      st.className = 'upload-status ok';
+      if (addModalSession === session) {
+        st.textContent = msg;
+        st.className = 'upload-status ok';
+        clearTimeout(addModalCloseTimer);
+        addModalCloseTimer = setTimeout(() => {
+          if (addModalSession === session) closeAddCardModal();
+        }, 1050);
+      }
       showToast(msg);
-
-      setTimeout(() => closeAddCardModal(), 1050);
     } catch (err) {
-      st.textContent = `❌ Could not save card: ${err.message}`;
-      st.className = 'upload-status err';
+      if (addModalSession === session) {
+        st.textContent = `❌ Could not save card: ${err.message}`;
+        st.className = 'upload-status err';
+      }
     } finally {
       ghBtn.disabled = false;
       locBtn.disabled = false;
@@ -2967,8 +3194,12 @@
     if (!state.customStore.deletedIds) state.customStore.deletedIds = [];
     if (!state.customStore.deletedIds.includes(card.id)) state.customStore.deletedIds.push(card.id);
     saveLocalCustomStore(state.customStore);
-    delete state.sessionPhotos[card.id];
+    clearSessionPhoto(card.id);
     delete state.realPhotoLoaded[card.id];
+    if (state.statusOverrides[card.id]) {
+      delete state.statusOverrides[card.id];
+      saveLocalStatusOverrides(state.statusOverrides);
+    }
     await deleteLocalPhotoBlob(card.id);
 
     syncCardsArray();
@@ -2978,6 +3209,12 @@
     if (hasGitHubEditPermissions()) {
       try {
         await saveCustomCardsToGitHub(`Remove custom card: ${card.character} (${card.cardNum})`);
+        if (card.recommendedPath) {
+          await deleteFromGitHubIfExists(
+            card.recommendedPath,
+            `Remove deleted card photo: ${card.character} (${card.cardNum})`
+          ).catch(() => {});
+        }
         showToast(`☁️ Removed ${card.character} & synced to GitHub.`);
       } catch (err) {
         showToast(`Removed locally (GitHub sync error: ${err.message})`);
@@ -3010,10 +3247,12 @@
     const verEl = document.getElementById('about-version-num');
     if (verEl) verEl.textContent = APP_VERSION;
     document.getElementById('about-modal').classList.add('open');
+    syncAnimationsState();
   }
 
   function closeAboutModal() {
     document.getElementById('about-modal').classList.remove('open');
+    syncAnimationsState();
   }
 
   function syncAnimationsState() {
@@ -3025,7 +3264,10 @@
       btn.setAttribute('aria-pressed', paused ? 'true' : 'false');
     }
     document.querySelectorAll('img.vault-anim-gif').forEach(img => {
-      const target = paused ? img.dataset.poster : img.dataset.gif;
+      const panel = img.closest('.tab-panel');
+      const modal = img.closest('.modal-backdrop');
+      const isVisible = (!panel || panel.classList.contains('active')) && (!modal || modal.classList.contains('open'));
+      const target = (!paused && isVisible) ? img.dataset.gif : img.dataset.poster;
       if (target && img.getAttribute('src') !== target) {
         img.setAttribute('src', target);
       }
@@ -3046,6 +3288,8 @@
   function closeGifLightbox() {
     const modal = document.getElementById('gif-lightbox-modal');
     if (modal) modal.classList.remove('open');
+    const img = document.getElementById('gif-lightbox-img');
+    if (img) img.removeAttribute('src');
   }
 
   // ==========================================================================
@@ -3295,8 +3539,9 @@
       }
       const card = mapByStem[stem];
       if (card) {
-        state.sessionPhotos[card.id] = URL.createObjectURL(file);
+        setSessionPhoto(card.id, file);
         state.realPhotoLoaded[card.id] = true;
+        clearFailedImageCacheForCard(card);
         matched++;
       }
     });
@@ -3339,6 +3584,7 @@
     } else if (state.activeTab === 'explorer') {
       renderExplorer();
     } else if (state.activeTab === 'sets') {
+      initOddsBannerArt();
       renderSetsTab();
     } else if (state.activeTab === 'values') {
       renderValuesTab();
@@ -3389,46 +3635,36 @@
 
 
   // Boot & Event Wiring
-  // Auto-resolve Sets/Odds banner animated GIF (with poster & static fallbacks)
+  // Lazy-resolve Sets/Odds banner animated GIF only when Tab 5 is opened (avoids 5.5 MB download on initial boot)
+  let oddsBannerInitialized = false;
   function initOddsBannerArt() {
+    if (oddsBannerInitialized) return;
     const img = document.getElementById('sets-odds-banner-img');
     const btn = document.getElementById('sets-odds-banner-btn');
     if (!img) return;
+    oddsBannerInitialized = true;
     const posterUrl = img.dataset.poster || 'assets/animations/posters/kandy-hope-odds-confused.jpg';
-    const candidates = [
-      'assets/animations/kandy-hope-odds-confused.gif',
-      'assets/illustrations/kandy-hope-odds-confused.gif',
-      posterUrl,
-      'assets/illustrations/kandy-hope-odds-confused.jpg',
-      'assets/illustrations/kandy-hope-odds-confused.jpeg',
-      'assets/illustrations/kandy-hope-odds-confused.png',
-      'assets/illustrations/kandy-hope-odds-confused.webp',
-      'assets/illustrations/kandy-hope-waving.jpg'
-    ];
-    let idx = 0;
-    function tryNext() {
-      if (idx >= candidates.length) return;
-      const url = candidates[idx++];
-      const probe = new Image();
-      probe.onload = () => {
-        const isGif = /\.gif($|\?)/i.test(url);
-        img.dataset.gif = url;
-        if (!isGif) {
-          img.dataset.poster = url;
-        }
-        if (btn) btn.dataset.gifSrc = url;
-        img.src = (state.animationsPaused && isGif) ? img.dataset.poster : url;
-      };
-      probe.onerror = tryNext;
-      probe.src = url;
+    const gifUrl = img.dataset.gif || 'assets/animations/kandy-hope-odds-confused.gif';
+    if (btn && !btn.dataset.gifSrc) btn.dataset.gifSrc = gifUrl;
+    if (state.animationsPaused) {
+      img.src = posterUrl;
+      return;
     }
-    tryNext();
+    const probe = new Image();
+    probe.onload = () => {
+      if (!state.animationsPaused && state.activeTab === 'sets') {
+        img.src = gifUrl;
+      }
+    };
+    probe.onerror = () => {
+      img.src = posterUrl;
+    };
+    probe.src = gifUrl;
   }
 
   // [DOC §5.3 & §6.1] Application Bootstrap & DOM Event Wiring
   document.addEventListener('DOMContentLoaded', () => {
     initHeroPhoto();
-    initOddsBannerArt();
     updateGHButtonState();
 
     // Sync version labels & About modal controls
@@ -3640,7 +3876,21 @@
     });
 
     document.getElementById('gh-reset-local-btn').addEventListener('click', async () => {
-      if (!confirm('Reset local browser status & custom card cache to match GitHub Pages exactly?')) return;
+      const st = document.getElementById('gh-test-status');
+      if (!state.remoteStatusLoaded || !state.remoteCustomLoaded) {
+        st.textContent = '⏳ Fetching latest data from server before resetting...';
+        st.className = 'upload-status';
+        await Promise.allSettled([
+          loadRemoteStatusOverrides({ skipRender: true }),
+          loadRemoteCustomCards({ skipRender: true })
+        ]);
+      }
+      if (!state.remoteStatusLoaded || !state.remoteCustomLoaded) {
+        st.textContent = '❌ Cannot reset local cache while offline — server data could not be loaded.';
+        st.className = 'upload-status err';
+        return;
+      }
+      if (!confirm('Reset local browser status & custom card cache to match live GitHub/Cloudflare data exactly?')) return;
       state.statusOverrides = { ...state.remoteStatusOverrides };
       saveLocalStatusOverrides(state.statusOverrides);
       state.customStore = {
@@ -3651,10 +3901,9 @@
       syncCardsArray();
       renderActiveTab();
       updateDriftIndicatorUI();
-      const st = document.getElementById('gh-test-status');
-      st.textContent = '🔄 Local cache reset to match GitHub Pages exactly.';
+      st.textContent = '🔄 Local cache reset to match live data exactly.';
       st.className = 'upload-status ok';
-      showToast('🔄 Local browser cache synced with GitHub!');
+      showToast('🔄 Local browser cache synced with live data!');
     });
     document.getElementById('gh-close-btn').addEventListener('click', closeGHModal);
     document.getElementById('gh-modal').addEventListener('click', (e) => { if (e.target.id === 'gh-modal') closeGHModal(); });
@@ -3757,13 +4006,15 @@
     });
 
     document.getElementById('status-save-gh-btn').addEventListener('click', async () => {
-      if (!currentModalCard) return;
+      const targetCard = currentModalCard;
+      const session = cardModalSession;
+      if (!targetCard) return;
       if (!state.gh.token) {
         openGHModal('Paste your GitHub token once to sync collection status to GitHub!');
         return;
       }
-      applyPendingCardStatus(currentModalCard);
-      const nowMissing = isCardMissing(currentModalCard);
+      applyPendingCardStatus(targetCard);
+      const nowMissing = isCardMissing(targetCard);
       const btn = document.getElementById('status-save-gh-btn');
       const msg = document.getElementById('modal-status-msg');
       btn.disabled = true;
@@ -3772,16 +4023,20 @@
       msg.className = 'upload-status';
       try {
         await saveStatusOverridesToGitHub(
-          `Update card status (${nowMissing ? 'Missing' : 'Collected'}): ${currentModalCard.character} ${currentModalCard.parallel}`
+          `Update card status (${nowMissing ? 'Missing' : 'Collected'}): ${targetCard.character} ${targetCard.parallel}`
         );
-        syncModalStatusUI(currentModalCard, nowMissing, false);
-        msg.textContent = '✅ Status saved to GitHub! Live site updates in ~45 seconds.';
-        msg.className = 'upload-status ok';
-        showToast(nowMissing ? '☁️ Saved as Missing on GitHub' : `☁️ Marked ${currentModalCard.character} as Collected on GitHub!`);
+        if (cardModalSession === session) {
+          syncModalStatusUI(targetCard, nowMissing, false);
+          msg.textContent = '✅ Status saved to GitHub! Live site updates in ~30 seconds.';
+          msg.className = 'upload-status ok';
+        }
+        showToast(nowMissing ? '☁️ Saved as Missing on GitHub' : `☁️ Marked ${targetCard.character} as Collected on GitHub!`);
         if (!nowMissing) burstConfetti();
       } catch (err) {
-        msg.textContent = `❌ GitHub sync failed (saved locally instead): ${err.message}`;
-        msg.className = 'upload-status err';
+        if (cardModalSession === session) {
+          msg.textContent = `❌ GitHub sync failed (saved locally instead): ${err.message}`;
+          msg.className = 'upload-status err';
+        }
       } finally {
         btn.disabled = false;
         btn.textContent = '☁️ Save Status to GitHub';
@@ -3887,7 +4142,10 @@
 
     // Save Staged Photo Directly to GitHub
     document.getElementById('modal-save-gh-btn').addEventListener('click', async () => {
-      if (!currentModalCard || !state.stagedCardPhoto) return;
+      const targetCard = currentModalCard;
+      const staged = state.stagedCardPhoto;
+      const session = cardModalSession;
+      if (!targetCard || !staged) return;
       if (!state.gh.token) {
         openGHModal('Paste your GitHub Personal Access Token once to enable direct saving to GitHub!');
         return;
@@ -3895,56 +4153,68 @@
 
       const btn = document.getElementById('modal-save-gh-btn');
       const statusEl = document.getElementById('modal-upload-status');
-      const shouldAlsoMarkOwned = isCardMissing(currentModalCard) && document.getElementById('opt-mark-owned').checked;
+      const shouldAlsoMarkOwned = isCardMissing(targetCard) && document.getElementById('opt-mark-owned').checked;
 
       btn.disabled = true;
       btn.textContent = '⏳ Uploading to GitHub...';
-      statusEl.textContent = `Committing ${currentModalCard.recommendedPath} to GitHub...`;
+      statusEl.textContent = `Committing ${targetCard.recommendedPath} to GitHub...`;
       statusEl.className = 'upload-status';
 
       try {
         await uploadToGitHub(
-          currentModalCard.recommendedPath,
-          state.stagedCardPhoto.outBase64,
-          `Update card photo: ${currentModalCard.character} (${currentModalCard.cardNum} ${getCardSerial(currentModalCard)})`
+          targetCard.recommendedPath,
+          staged.outBase64,
+          `Update card photo: ${targetCard.character} (${targetCard.cardNum} ${getCardSerial(targetCard)})`
         );
 
         if (shouldAlsoMarkOwned) {
           pendingModalMissingState = false;
-          applyPendingCardStatus(currentModalCard);
+          applyPendingCardStatus(targetCard);
           await saveStatusOverridesToGitHub(
-            `Mark collected with new photo: ${currentModalCard.character} ${currentModalCard.parallel}`
+            `Mark collected with new photo: ${targetCard.character} ${targetCard.parallel}`
           );
-          syncModalStatusUI(currentModalCard, false, false);
+          if (cardModalSession === session) {
+            syncModalStatusUI(targetCard, false, false);
+          }
         }
 
-        const keepUrl = URL.createObjectURL(state.stagedCardPhoto.outBlob);
-        state.sessionPhotos[currentModalCard.id] = keepUrl;
-        state.realPhotoLoaded[currentModalCard.id] = true;
-        markRecentUpload(currentModalCard.recommendedPath);
+        const keepUrl = setSessionPhoto(targetCard.id, staged.outBlob);
+        state.realPhotoLoaded[targetCard.id] = true;
+        clearFailedImageCacheForCard(targetCard);
+        // Update IndexedDB with the new photo (syncedAt auto-evicts after 10 min so old photos never resurrect!)
+        await saveLocalPhotoBlob(targetCard.id, staged.outBlob, Date.now());
+        markRecentUpload(targetCard.recommendedPath);
         state.recentUploads = loadRecentUploads();
 
-        document.getElementById('modal-img').src = keepUrl;
+        if (cardModalSession === session) {
+          document.getElementById('modal-img').src = keepUrl;
+        }
         renderActiveTab();
         updatePhotoCounter();
 
-        statusEl.textContent = shouldAlsoMarkOwned
-          ? '✅ Photo saved & card marked as Collected on GitHub!'
-          : '✅ Saved to GitHub! Your live site updates automatically in ~45 seconds.';
-        statusEl.className = 'upload-status ok';
-        showToast(`☁️ Saved ${currentModalCard.character} to GitHub!`);
+        if (cardModalSession === session) {
+          statusEl.textContent = shouldAlsoMarkOwned
+            ? '✅ Photo saved & card marked as Collected on GitHub!'
+            : '✅ Saved to GitHub! Your live site updates automatically in ~30 seconds.';
+          statusEl.className = 'upload-status ok';
+          clearTimeout(cardModalStageTimer);
+          cardModalStageTimer = setTimeout(() => {
+            if (cardModalSession === session && state.stagedCardPhoto === staged) {
+              if (state.stagedCardPhoto.previewUrl) {
+                URL.revokeObjectURL(state.stagedCardPhoto.previewUrl);
+              }
+              state.stagedCardPhoto = null;
+              document.getElementById('staged-panel').classList.remove('visible');
+            }
+          }, 1800);
+        }
+        showToast(`☁️ Saved ${targetCard.character} to GitHub!`);
         burstConfetti();
-
-        setTimeout(() => {
-          if (state.stagedCardPhoto && state.stagedCardPhoto.previewUrl) {
-            URL.revokeObjectURL(state.stagedCardPhoto.previewUrl);
-          }
-          state.stagedCardPhoto = null;
-          document.getElementById('staged-panel').classList.remove('visible');
-        }, 1800);
       } catch (err) {
-        statusEl.textContent = `❌ Upload failed: ${err.message}`;
-        statusEl.className = 'upload-status err';
+        if (cardModalSession === session) {
+          statusEl.textContent = `❌ Upload failed: ${err.message}`;
+          statusEl.className = 'upload-status err';
+        }
       } finally {
         btn.disabled = false;
         btn.textContent = '☁️ Confirm & Save to GitHub';
@@ -3953,41 +4223,57 @@
 
     // Save Staged Photo Locally (Auto-Renamed)
     document.getElementById('modal-save-local-btn').addEventListener('click', async () => {
-      if (!currentModalCard || !state.stagedCardPhoto) return;
-      const exactFilename = `${currentModalCard.baseFilename}.jpg`;
+      const targetCard = currentModalCard;
+      const staged = state.stagedCardPhoto;
+      const session = cardModalSession;
+      if (!targetCard || !staged) return;
+      const exactFilename = `${targetCard.baseFilename}.jpg`;
       const statusEl = document.getElementById('modal-upload-status');
-      const shouldAlsoMarkOwned = isCardMissing(currentModalCard) && document.getElementById('opt-mark-owned').checked;
+      const shouldAlsoMarkOwned = isCardMissing(targetCard) && document.getElementById('opt-mark-owned').checked;
       try {
-        const res = await saveBlobLocally(state.stagedCardPhoto.outBlob, exactFilename);
+        const res = await saveBlobLocally(staged.outBlob, exactFilename);
         if (res === 'cancelled') return;
 
         if (shouldAlsoMarkOwned) {
           pendingModalMissingState = false;
-          applyPendingCardStatus(currentModalCard);
-          syncModalStatusUI(currentModalCard, false, false);
+          applyPendingCardStatus(targetCard);
+          if (cardModalSession === session) {
+            syncModalStatusUI(targetCard, false, false);
+          }
         }
 
-        const keepUrl = URL.createObjectURL(state.stagedCardPhoto.outBlob);
-        state.sessionPhotos[currentModalCard.id] = keepUrl;
-        state.realPhotoLoaded[currentModalCard.id] = true;
-        await saveLocalPhotoBlob(currentModalCard.id, state.stagedCardPhoto.outBlob);
-        document.getElementById('modal-img').src = keepUrl;
+        const keepUrl = setSessionPhoto(targetCard.id, staged.outBlob);
+        state.realPhotoLoaded[targetCard.id] = true;
+        clearFailedImageCacheForCard(targetCard);
+        await saveLocalPhotoBlob(targetCard.id, staged.outBlob, null);
+        if (cardModalSession === session) {
+          document.getElementById('modal-img').src = keepUrl;
+          statusEl.textContent = `💾 Saved locally as ${exactFilename}! (Put in assets/cards/${targetCard.folder}/)`;
+          statusEl.className = 'upload-status ok';
+        }
         renderActiveTab();
         updatePhotoCounter();
-
-        statusEl.textContent = `💾 Saved locally as ${exactFilename}! (Put in assets/cards/${currentModalCard.folder}/)`;
-        statusEl.className = 'upload-status ok';
         showToast(`💾 Saved as ${exactFilename}`);
       } catch (err) {
-        statusEl.textContent = `❌ Local save failed: ${err.message}`;
-        statusEl.className = 'upload-status err';
+        if (cardModalSession === session) {
+          statusEl.textContent = `❌ Local save failed: ${err.message}`;
+          statusEl.className = 'upload-status err';
+        }
       }
     });
 
+    // Initial render + batched remote sync (verifies token first, fetches overlays in parallel, hydrates IDB, then 1 single re-render)
     renderActiveTab();
-    hydrateLocalPhotoBlobs();
-    loadRemoteStatusOverrides();
-    loadRemoteCustomCards();
-    verifyStoredGitHubPermissions();
+    (async function bootRemoteSync() {
+      await verifyStoredGitHubPermissions();
+      await Promise.allSettled([
+        loadRemoteStatusOverrides({ skipRender: true }),
+        loadRemoteCustomCards({ skipRender: true })
+      ]);
+      await hydrateLocalPhotoBlobs({ skipRender: true });
+      renderActiveTab();
+      updateDriftIndicatorUI();
+      updatePhotoCounter();
+    })();
   });
 })();

@@ -1,5 +1,5 @@
 <!-- ==========================================================================
-     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.18)
+     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.19)
      [DOC §3.2] See DESIGN.md at repository root for full code-level architecture.
      Search "[DOC §" across index.html, css/styles.css, js/app.js & js/data.js.
      ========================================================================== -->
@@ -9,10 +9,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Kandy &amp; Hope's Marvel Card Vault ✨ 2026 Chrome &amp; Neon</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23ec4899'/%3E%3Cstop offset='50%25' stop-color='%238b5cf6'/%3E%3Cstop offset='100%25' stop-color='%2306b6d4'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-size='34'%3E%E2%9C%A8%3C/text%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&family=JetBrains+Mono:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/styles.css?v=1.18" />
+  <link rel="stylesheet" href="css/styles.css?v=1.19" />
+  <!-- [DOC §3.2 & §9.2] Deferred Script Load Order: data.js -> bios.js -> app.js (bump ?v= on release) -->
+  <script defer src="js/data.js?v=1.19"></script>
+  <script defer src="js/bios.js?v=1.19"></script>
+  <script defer src="js/app.js?v=1.19"></script>
 </head>
 <body>
   <canvas id="confetti-canvas"></canvas>
@@ -31,7 +36,7 @@
       <div class="brand-pill">
         <span class="brand-dot"></span>
         <span>Kandy &amp; Hope's Marvel Card Vault · 2026 Edition</span>
-        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.18</button>
+        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.19</button>
       </div>
       <div class="top-actions">
         <span id="photo-progress-badge" class="pill">0 / 180 Real Photos Loaded</span>
@@ -52,9 +57,9 @@
     <header class="hero">
       <div class="hero-photo-wrap">
         <div class="hero-polaroid">
-          <img id="hero-photo" src="assets/photos/kandy-and-hope.svg" alt="Kandy and Hope" />
+          <img id="hero-photo" src="assets/photos/kandy-and-hope.jpg" alt="Kandy and Hope" width="414" height="230" fetchpriority="high" decoding="async" />
         </div>
-        <button class="photo-upload-chip" onclick="document.getElementById('hero-photo-input').click()">
+        <button type="button" id="hero-photo-change-btn" class="photo-upload-chip">
           📸 Change Our Photo
         </button>
         <div id="hero-save-actions" class="hero-save-actions">
@@ -115,7 +120,7 @@
             data-gif-caption="Hope unveiling a sparkling rainbow hit right beside her graded slabs and Moon Girl &amp; Devil Dinosaur shelf!"
             aria-label="Enlarge Hope's Glowing Trading Card Reveal animation">
             <img class="vault-anim-gif"
-              src="assets/animations/hope-glowing-card-reveal.gif"
+              src="assets/animations/posters/hope-glowing-card-reveal.jpg"
               data-gif="assets/animations/hope-glowing-card-reveal.gif"
               data-poster="assets/animations/posters/hope-glowing-card-reveal.jpg"
               alt="Hope excitedly revealing a glowing rainbow trading card"
@@ -135,7 +140,7 @@
               data-gif-caption="Moon Girl and Devil Dinosaur celebrating Hope's 2026 Topps Chrome Marvel Rainbow HQ!"
               aria-label="Enlarge Moon Girl and Devil Dinosaur High-Five animation">
               <img class="vault-anim-gif"
-                src="assets/animations/superhero-trex-loop.gif"
+                src="assets/animations/posters/superhero-trex-loop.jpg"
                 data-gif="assets/animations/superhero-trex-loop.gif"
                 data-poster="assets/animations/posters/superhero-trex-loop.jpg"
                 alt="Moon Girl and Devil Dinosaur comic high-five animation"
@@ -158,7 +163,7 @@
             data-gif-caption="Ripping into a fresh pack and celebrating a gleaming rainbow graded slab pull!"
             aria-label="Enlarge Kandy's Chrome Hit Victory animation">
             <img class="vault-anim-gif"
-              src="assets/animations/kandy-card-victory.gif"
+              src="assets/animations/posters/kandy-card-victory.jpg"
               data-gif="assets/animations/kandy-card-victory.gif"
               data-poster="assets/animations/posters/kandy-card-victory.jpg"
               alt="Kandy ripping a glowing pack and celebrating a sparkling card hit"
@@ -185,7 +190,7 @@
             data-gif-caption="Kandy &amp; Hope lighting up the card table with a glowing Neon Marvel foil pull!"
             aria-label="Enlarge Neon Glow Pack Opening Celebration animation">
             <img class="vault-anim-gif"
-              src="assets/animations/pack-opening-celebration.gif"
+              src="assets/animations/posters/pack-opening-celebration.jpg"
               data-gif="assets/animations/pack-opening-celebration.gif"
               data-poster="assets/animations/posters/pack-opening-celebration.jpg"
               alt="Kandy and Hope celebrating a glowing trading card pack opening"
@@ -212,7 +217,7 @@
             data-gif-caption="Hunting dazzling blue cracked-ice 2026 Topps Chrome Sapphire parallels, Infinite Sapphire, Hidden Gems, and Padparadscha 1/1s!"
             aria-label="Enlarge Sapphire Edition animation">
             <img class="vault-anim-gif"
-              src="assets/animations/kandy-card-victory.gif"
+              src="assets/animations/posters/kandy-card-victory.jpg"
               data-gif="assets/animations/kandy-card-victory.gif"
               data-poster="assets/animations/posters/kandy-card-victory.jpg"
               alt="Kandy celebrating a glowing Sapphire trading card pull"
@@ -239,7 +244,7 @@
             data-gif-caption="Explore every card, graded slab, autograph, and rainbow parallel across both collections."
             aria-label="Enlarge Joyful Trading Card Welcome animation">
             <img class="vault-anim-gif"
-              src="assets/animations/kandy-hope-welcome.gif"
+              src="assets/animations/posters/kandy-hope-welcome.jpg"
               data-gif="assets/animations/kandy-hope-welcome.gif"
               data-poster="assets/animations/posters/kandy-hope-welcome.jpg"
               alt="Kandy and Hope welcoming visitors at their trading card table"
@@ -318,7 +323,7 @@
             aria-label="Enlarge Kandy and Hope checking pull odds animation">
             <img id="sets-odds-banner-img"
               class="vault-anim-gif"
-              src="assets/animations/kandy-hope-odds-confused.gif"
+              src="assets/animations/posters/kandy-hope-odds-confused.jpg"
               data-gif="assets/animations/kandy-hope-odds-confused.gif"
               data-poster="assets/animations/posters/kandy-hope-odds-confused.jpg"
               alt="Kandy and Hope scratching their heads looking confused holding a calculator, graphs, and pull-odds charts"
@@ -382,7 +387,7 @@
             data-gif-caption="Kandy &amp; Hope pulling twin gleaming graded slabs together at the trading card table!"
             aria-label="Enlarge Double Graded Slab Celebration animation">
             <img class="vault-anim-gif"
-              src="assets/animations/pack-opening-adventure.gif"
+              src="assets/animations/posters/pack-opening-adventure.jpg"
               data-gif="assets/animations/pack-opening-adventure.gif"
               data-poster="assets/animations/posters/pack-opening-adventure.jpg"
               alt="Kandy and Hope celebrating twin glowing graded slabs together"
@@ -511,7 +516,7 @@
       <button id="modal-close-btn" class="modal-close" aria-label="Close">✕</button>
       <div class="modal-grid">
         <div class="modal-preview-card" id="modal-drop-preview">
-          <img id="modal-img" src="" alt="Card preview" />
+          <img id="modal-img" alt="Card preview" />
         </div>
         <div>
           <span id="modal-owner-badge" class="pill pill-pink" style="margin-bottom:10px;"></span>
@@ -666,7 +671,7 @@
                 <span id="add-preview-grade-badge" class="ace-floating-badge ace-10" style="display:none;">
                   <span>ACE</span><span class="grade-num">10</span>
                 </span>
-                <img id="add-preview-img" src="" alt="New card preview" />
+                <img id="add-preview-img" alt="New card preview" />
               </div>
             </div>
             <div class="card-caption" style="padding:10px 4px 2px;">
@@ -803,18 +808,18 @@
       </div>
 
       <div class="about-logo-stage">
-        <img src="assets/photos/biddyboo-software-logo.png" alt="BiddyBoo Software Logo" class="about-logo-img" />
+        <img src="assets/photos/biddyboo-software-logo.png" alt="BiddyBoo Software Logo" class="about-logo-img" loading="lazy" decoding="async" />
       </div>
 
       <div class="about-version-row">
-        <span class="about-version-badge">Version <strong id="about-version-num">V1.18</strong></span>
+        <span class="about-version-badge">Version <strong id="about-version-num">V1.19</strong></span>
         <span class="about-meta-dot">•</span>
         <span class="about-edition-text">2026 Chrome &amp; Neon Marvel Edition</span>
       </div>
 
       <div class="about-duo-strip">
         <img class="vault-anim-gif about-duo-thumb about-duo-gif"
-          src="assets/animations/kandy-hope-welcome.gif"
+          src="assets/animations/posters/kandy-hope-welcome.jpg"
           data-gif="assets/animations/kandy-hope-welcome.gif"
           data-poster="assets/animations/posters/kandy-hope-welcome.jpg"
           alt="Kandy and Hope joyful trading card welcome animation"
@@ -838,7 +843,7 @@
         <p id="gif-lightbox-caption" style="margin:0;color:var(--text-muted);font-size:0.9rem;font-weight:600;"></p>
       </div>
       <div class="gif-lightbox-stage">
-        <img id="gif-lightbox-img" src="" alt="Full-size vault animation" />
+        <img id="gif-lightbox-img" alt="Full-size vault animation" />
       </div>
     </div>
   </div>
@@ -891,10 +896,5 @@
       <div id="export-status-msg" class="upload-status"></div>
     </div>
   </div>
-
-  <!-- [DOC §3.2 & §9.2] Script Load Order: data.js -> bios.js -> app.js (bump ?v= on release) -->
-  <script src="js/data.js?v=1.18"></script>
-  <script src="js/bios.js"></script>
-  <script src="js/app.js?v=1.18"></script>
 </body>
 </html>

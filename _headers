@@ -1,0 +1,28 @@
+# Cloudflare Workers Static Assets Cache & Security Headers
+# Live JSON overlays stay uncached so in-app GitHub Sync updates show up immediately.
+/js/collection-status.json
+  Cache-Control: no-store
+
+/js/custom-cards.json
+  Cache-Control: no-store
+
+# Card photos (app.js appends ?v=<ts> via recentUploads after swaps)
+/assets/cards/*
+  Cache-Control: public, max-age=604800, stale-while-revalidate=86400
+
+# Animations, posters, stickers & photos
+/assets/animations/*
+  Cache-Control: public, max-age=2592000
+
+/assets/stickers/*
+  Cache-Control: public, max-age=2592000
+
+/assets/photos/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=86400
+
+# Versioned CSS & JS (?v=X.YY bumped on every release)
+/css/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=86400
+
+/js/*.js
+  Cache-Control: public, max-age=86400, stale-while-revalidate=86400
