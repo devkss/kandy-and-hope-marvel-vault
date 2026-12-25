@@ -1500,6 +1500,40 @@ function extractLabBytesOpenCv(cv, rotImageData) {
 }
 
 /**
+ * Decide whether to skip homography warping and compute target output dimensions
+ * for all 5 card scenarios without falsely treating missing cardBox as already cropped
+ * or ignoring manual customQuadPx on graded slabs.
+ */
+export function resolveWarpMode({
+  rotW,
+  rotH,
+  rotCardBox = null,
+  orientation = 'portrait',
+  caseType = 'raw',
+  customQuadPx = null,
+  useFullImage = false
+}) {
+  const hasCustomQuad = isValidPointList(customQuadPx);
+  const isGradedSlab = caseType === 'graded-slab';
+  const autoAlreadyCropped =
+    caseType === 'already-cropped' ||
+    detectAlreadyCropped(rotW, rotH, rotCardBox, orientation);
+
+  const skipWarp = Boolean(useFullImage || (!hasCustomQuad && (isGradedSlab || autoAlreadyCropped)));
+
+  let dstW = orientation === 'landscape' ? FULL_LANDSCAPE_W : FULL_PORTRAIT_W;
+  let dstH = orientation === 'landscape' ? FULL_LANDSCAPE_H : FULL_PORTRAIT_H;
+  if (isGradedSlab && skipWarp) {
+    // Preserve full graded slab aspect ratio without slicing off the grading label.
+    const scale = Math.min(1, 1400 / Math.max(rotW, rotH));
+    dstW = Math.max(1, Math.round(rotW * scale));
+    dstH = Math.max(1, Math.round(rotH * scale));
+  }
+
+  return { hasCustomQuad, isGradedSlab, autoAlreadyCropped, skipWarp, dstW, dstH };
+}
+
+/**
  * Full browser card crop, homography deskew, enhancement, serial boost, loupe & WebP encode pipeline.
  */
 export async function processCardImage({ sourceCanvas, aiResult = {}, options = {} }) {
@@ -1531,21 +1565,15 @@ export async function processCardImage({ sourceCanvas, aiResult = {}, options = 
     ? serialBoxOverrideNorm
     : transformNormalizedBox(aiResult?.serialBox, rotationDegrees);
 
-  const isGradedSlab = caseType === 'graded-slab';
-  const autoAlreadyCropped =
-    caseType === 'already-cropped' ||
-    detectAlreadyCropped(rotW, rotH, rotCardBox || [0, 0, 1000, 1000], orientation);
-
-  const skipWarp = Boolean(useFullImage || isGradedSlab || (!isValidPointList(customQuadPx) && autoAlreadyCropped));
-
-  let dstW = orientation === 'landscape' ? FULL_LANDSCAPE_W : FULL_PORTRAIT_W;
-  let dstH = orientation === 'landscape' ? FULL_LANDSCAPE_H : FULL_PORTRAIT_H;
-  if (isGradedSlab && !isValidPointList(customQuadPx)) {
-    // Preserve full graded slab aspect ratio without slicing off the grading label.
-    const scale = Math.min(1, 1400 / Math.max(rotW, rotH));
-    dstW = Math.max(1, Math.round(rotW * scale));
-    dstH = Math.max(1, Math.round(rotH * scale));
-  }
+  const { hasCustomQuad, isGradedSlab, skipWarp, dstW, dstH } = resolveWarpMode({
+    rotW,
+    rotH,
+    rotCardBox,
+    orientation,
+    caseType,
+    customQuadPx,
+    useFullImage
+  });
 
   const rotCtx = rotatedCanvas.getContext('2d');
   const rotImageData = rotCtx.getImageData(0, 0, rotW, rotH);
@@ -1558,7 +1586,7 @@ export async function processCardImage({ sourceCanvas, aiResult = {}, options = 
   if (skipWarp) {
     finalQuadPx = [[0, 0], [rotW, 0], [rotW, rotH], [0, rotH]];
     cropConfidence = isGradedSlab ? 0.5 : 0.96;
-  } else if (isValidPointList(customQuadPx)) {
+  } else if (hasCustomQuad) {
     finalQuadPx = cloneQuad(customQuadPx);
     cropConfidence = 1.0;
   } else if (rotCardBox) {

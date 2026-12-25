@@ -44,7 +44,8 @@ import {
   computeHomographyMatrix,
   warpRgbaPureJs,
   computeDHashFromRgba,
-  applyPureJsEnhancement
+  applyPureJsEnhancement,
+  resolveWarpMode
 } from '../js/importer/vision-crop.js';
 
 const TEST_PAT = 'ghp_secretTestOwnerToken1234567890';
@@ -2274,4 +2275,75 @@ test('applyPureJsEnhancement avoids NaN/out-of-range, lifts low-contrast serialR
     assert.equal(Number.isFinite(fullOut[i]), true);
     assert.ok(fullOut[i] >= 0 && fullOut[i] <= 255);
   }
+});
+
+test('resolveWarpMode keeps null cardBox uncropped on 3:4/4:3 photos and honors customQuadPx on graded slabs', () => {
+  // Missing cardBox on 3:4 portrait or 4:3 landscape must NOT falsely trigger already-cropped
+  assert.equal(detectAlreadyCropped(3000, 4000, null, 'portrait'), false);
+  assert.equal(detectAlreadyCropped(4000, 3000, null, 'landscape'), false);
+
+  const nullBoxPortrait = resolveWarpMode({
+    rotW: 3000,
+    rotH: 4000,
+    rotCardBox: null,
+    orientation: 'portrait',
+    caseType: 'raw'
+  });
+  assert.equal(nullBoxPortrait.autoAlreadyCropped, false);
+  assert.equal(nullBoxPortrait.skipWarp, false);
+  assert.equal(nullBoxPortrait.dstW, 1000);
+  assert.equal(nullBoxPortrait.dstH, 1400);
+
+  const nullBoxLandscape = resolveWarpMode({
+    rotW: 4000,
+    rotH: 3000,
+    rotCardBox: null,
+    orientation: 'landscape',
+    caseType: 'penny-sleeve'
+  });
+  assert.equal(nullBoxLandscape.autoAlreadyCropped, false);
+  assert.equal(nullBoxLandscape.skipWarp, false);
+  assert.equal(nullBoxLandscape.dstW, 1400);
+  assert.equal(nullBoxLandscape.dstH, 1000);
+
+  // Graded slab without customQuadPx skips warp and preserves aspect ratio
+  const slabAuto = resolveWarpMode({
+    rotW: 1000,
+    rotH: 1800,
+    rotCardBox: [150, 100, 920, 900],
+    orientation: 'portrait',
+    caseType: 'graded-slab'
+  });
+  assert.equal(slabAuto.skipWarp, true);
+  assert.equal(slabAuto.dstW, 778);
+  assert.equal(slabAuto.dstH, 1400);
+
+  // Graded slab WITH manual customQuadPx MUST warp to 1000x1400 (or 1400x1000 landscape)
+  const customQuadPx = [[120, 220], [880, 220], [880, 1280], [120, 1280]];
+  const slabCustom = resolveWarpMode({
+    rotW: 1000,
+    rotH: 1800,
+    rotCardBox: [150, 100, 920, 900],
+    orientation: 'portrait',
+    caseType: 'graded-slab',
+    customQuadPx
+  });
+  assert.equal(slabCustom.hasCustomQuad, true);
+  assert.equal(slabCustom.skipWarp, false);
+  assert.equal(slabCustom.dstW, 1000);
+  assert.equal(slabCustom.dstH, 1400);
+
+  // Graded slab with explicit useFullImage=true skips warp and keeps natural slab aspect ratio
+  const slabFullOverride = resolveWarpMode({
+    rotW: 1000,
+    rotH: 1800,
+    rotCardBox: [150, 100, 920, 900],
+    orientation: 'portrait',
+    caseType: 'graded-slab',
+    customQuadPx,
+    useFullImage: true
+  });
+  assert.equal(slabFullOverride.skipWarp, true);
+  assert.equal(slabFullOverride.dstW, 778);
+  assert.equal(slabFullOverride.dstH, 1400);
 });
