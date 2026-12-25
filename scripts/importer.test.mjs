@@ -3,9 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 import { createWorkerHandler } from '../src/worker.js';
 import { buildCloudflareOutput } from './build-cf-output.mjs';
+import {
+  normalizeNameKey,
+  parseSerialText,
+  extractFilenameHints,
+  resolveCardMatch
+} from '../js/importer/catalog-matcher.js';
 
 const TEST_PAT = 'ghp_secretTestOwnerToken1234567890';
 const TEST_GEMINI_KEY = 'AIzaSyFakeSecretGeminiKeyValue987654321';
@@ -384,4 +391,492 @@ test('buildCloudflareOutput produces Build Output v1 with Worker bundle and excl
   for (const excluded of ['src', 'scripts', 'docs', '.github', '.worktrees', '.superpowers', '.git', '.cloudflare']) {
     assert.equal(fs.existsSync(path.join(assetsDir, excluded)), false, `Expected ${excluded} to be excluded from assets`);
   }
+});
+
+// ============================================================================
+// Task 2: Deterministic Checklist & Routing Matcher (js/importer/catalog-matcher.js)
+// ============================================================================
+
+function loadRealVaultCatalog() {
+  const repoRoot = process.cwd();
+  const checklistRef = JSON.parse(fs.readFileSync(path.join(repoRoot, 'js', 'checklist-ref.json'), 'utf8'));
+  const ctx = { window: {} };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(repoRoot, 'js', 'data.js'), 'utf8'), ctx);
+  return {
+    checklistRef,
+    displays: ctx.window.VAULT_DISPLAYS,
+    baseCards: ctx.window.VAULT_CARDS
+  };
+}
+
+function makeAiResult(overrides = {}) {
+  return {
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    subsetName: 'Base Parallel',
+    character: 'Black Cat',
+    artist: null,
+    parallelGuess: 'Purple Shimmer Refractor',
+    serialText: '72/75',
+    printRun: 75,
+    orientation: 'portrait',
+    rotationDegrees: 0,
+    caseType: 'penny-sleeve',
+    cardBox: [100, 200, 900, 700],
+    cardQuad: null,
+    serialBox: null,
+    confidence: {
+      set: 0.99,
+      subset: 0.98,
+      character: 0.99,
+      parallel: 0.95,
+      serial: 0.97
+    },
+    notes: '',
+    ...overrides
+  };
+}
+
+test('normalizeNameKey handles aliases, punctuation, and whitespace deterministically', () => {
+  assert.equal(normalizeNameKey('Doc Octopus'), normalizeNameKey('Doctor Octopus'));
+  assert.equal(normalizeNameKey('Dr. Octopus'), normalizeNameKey('Doctor Octopus'));
+  assert.equal(normalizeNameKey('SP//dr'), 'spdr');
+  assert.equal(normalizeNameKey('SPDR'), 'spdr');
+  assert.equal(normalizeNameKey('U.S. Agent'), 'us agent');
+  assert.equal(normalizeNameKey('US Agent'), 'us agent');
+  assert.equal(normalizeNameKey('M.O.D.O.K.'), 'modok');
+  assert.equal(normalizeNameKey("Hallows'   Eve!"), 'hallows eve');
+  assert.equal(normalizeNameKey('  Thor & Nova  '), 'thor and nova');
+});
+
+test('parseSerialText formats valid serials cleanly and handles Unnumbered', () => {
+  assert.deepEqual(parseSerialText('72/75'), { serial: '72/75', numerator: 72, printRun: 75 });
+  assert.deepEqual(parseSerialText('08/10'), { serial: '08/10', numerator: 8, printRun: 10 });
+  assert.deepEqual(parseSerialText('8/10'), { serial: '08/10', numerator: 8, printRun: 10 });
+  assert.deepEqual(parseSerialText('071/250'), { serial: '071/250', numerator: 71, printRun: 250 });
+  assert.deepEqual(parseSerialText('71 / 250'), { serial: '071/250', numerator: 71, printRun: 250 });
+  assert.deepEqual(parseSerialText('4/5'), { serial: '4/5', numerator: 4, printRun: 5 });
+  assert.deepEqual(parseSerialText('1/1'), { serial: '1/1', numerator: 1, printRun: 1 });
+  assert.deepEqual(parseSerialText('/25'), { serial: '/25', numerator: null, printRun: 25 });
+  assert.deepEqual(parseSerialText(''), { serial: 'Unnumbered', numerator: null, printRun: null });
+  assert.deepEqual(parseSerialText('Unnumbered'), { serial: 'Unnumbered', numerator: null, printRun: null });
+  assert.deepEqual(parseSerialText(null), { serial: 'Unnumbered', numerator: null, printRun: null });
+});
+
+test('extractFilenameHints extracts serials, cardNum hints, and ignores camera timestamps', () => {
+  const f1 = extractFilenameHints('Fanfare Wolverine 40_50.JPG');
+  assert.equal(f1.serial, '40/50');
+  assert.equal(f1.printRun, 50);
+  assert.equal(f1.subsetHint, 'Fanfare');
+
+  const f2 = extractFilenameHints('BlackCat_72_75.webp');
+  assert.equal(f2.serial, '72/75');
+  assert.equal(f2.printRun, 75);
+
+  const f3 = extractFilenameHints('d3_r1c1_daredevil_04_10.jpg');
+  assert.equal(f3.serial, '04/10');
+  assert.equal(f3.printRun, 10);
+
+  const f4 = extractFilenameHints('VV-01_EmmaFrost_01_25.jpg');
+  assert.equal(f4.serial, '01/25');
+  assert.equal(f4.cardNumHint, '#VV-01');
+
+  const cam = extractFilenameHints('2020_0129_221009_105.JPG');
+  assert.equal(cam.serial, null);
+  assert.equal(cam.printRun, null);
+  assert.equal(cam.cardNumHint, null);
+});
+
+test('resolveCardMatch disambiguates (setName, displayId) collisions and resolves base #IDs per set with aliases', () => {
+  const catalog = loadRealVaultCatalog();
+
+  // #MM-1 Manga Madness (D204) vs Marquee Motion (D211)
+  const mmManga = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 204,
+    subsetName: 'Manga Madness',
+    character: 'Ghost-Spider',
+    parallelGuess: 'Manga Madness',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.equal(mmManga.displayId, 204);
+  assert.equal(mmManga.cardNum, '#MM-1');
+  assert.equal(mmManga.character, 'Ghost-Spider');
+  assert.equal(mmManga.checklistMatch, true);
+  assert.equal(mmManga.defaultAction, 'add-custom');
+  assert.equal(mmManga.needsReview, false);
+
+  const mmMarquee = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 211,
+    subsetName: 'Marquee Motion',
+    character: 'Spider-Man',
+    parallelGuess: 'Marquee Motion',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.equal(mmMarquee.displayId, 211);
+  assert.equal(mmMarquee.cardNum, '#MM-1');
+  assert.equal(mmMarquee.character, 'Spider-Man');
+  assert.equal(mmMarquee.checklistMatch, true);
+
+  // #TO-01 Topps Originals (D110) vs The One and Only (D121)
+  const toOrig = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 110,
+    subsetName: 'Topps Originals',
+    character: 'Black Cat',
+    parallelGuess: 'Topps Originals',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.equal(toOrig.displayId, 110);
+  assert.equal(toOrig.cardNum, '#TO-01');
+  assert.equal(toOrig.character, 'Black Cat');
+  assert.ok(toOrig.tags.includes('Case Hit'));
+
+  const toOneOnly = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 121,
+    subsetName: 'The One and Only',
+    character: 'Sam Wilson',
+    parallelGuess: 'The One and Only',
+    serialText: '1/1',
+    printRun: 1
+  }), catalog);
+  assert.equal(toOneOnly.displayId, 121);
+  assert.equal(toOneOnly.cardNum, '#TO-01');
+  assert.equal(toOneOnly.character, 'Sam Wilson');
+
+  // Same character name maps to different #IDs across Chrome vs Neon
+  const bcChrome = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Black Cat',
+    serialText: '72/75',
+    printRun: 75
+  }), catalog);
+  assert.equal(bcChrome.cardNum, '#13');
+
+  const bcNeon = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 5,
+    character: 'Black Cat',
+    parallelGuess: 'Purple Foil',
+    serialText: '72/75',
+    printRun: 75
+  }), catalog);
+  assert.equal(bcNeon.cardNum, '#137');
+
+  // Alias normalization in base checklist
+  assert.equal(resolveCardMatch(makeAiResult({ character: 'Doc Octopus', serialText: '12/50', printRun: 50, parallelGuess: 'Gold Refractor' }), catalog).cardNum, '#29');
+  assert.equal(resolveCardMatch(makeAiResult({ character: 'SPDR', serialText: '12/50', printRun: 50, parallelGuess: 'Gold Refractor' }), catalog).cardNum, '#140');
+  assert.equal(resolveCardMatch(makeAiResult({ character: 'US Agent', serialText: '12/50', printRun: 50, parallelGuess: 'Gold Refractor' }), catalog).cardNum, '#182');
+});
+
+test('resolveCardMatch narrows parallels strictly by printRun for unique and shared denominators', () => {
+  const catalog = loadRealVaultCatalog();
+
+  // Unique /89 in Neon -> Jubilee's Yellow & Pink Fireworks Foil
+  const neon89 = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 5,
+    character: 'Apocalypse',
+    parallelGuess: 'some vague foil',
+    serialText: '09/89',
+    printRun: 89
+  }), catalog);
+  assert.equal(neon89.parallel, "Jubilee's Yellow & Pink Fireworks Foil");
+  assert.equal(neon89.parallelCandidates.length, 1);
+  assert.equal(neon89.needsReview, false);
+  assert.equal(neon89.format, 'All Formats');
+  assert.match(neon89.odds, /1:780 Hobby/);
+
+  // Unique /399 in Chrome -> Spider-Web Refractor
+  const chrome399 = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Black Cat',
+    parallelGuess: 'Silver Web',
+    serialText: '01/399',
+    printRun: 399
+  }), catalog);
+  assert.equal(chrome399.parallel, 'Spider-Web Refractor');
+  assert.equal(chrome399.parallelCandidates.length, 1);
+  assert.ok(chrome399.tags.includes('Alpha #1'));
+  assert.equal(chrome399.needsReview, false);
+
+  // Shared /75 in Chrome -> only the 4 /75 candidates; low parallel confidence flags review
+  const chrome75Low = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Black Cat',
+    parallelGuess: 'Purple X-Fractor',
+    serialText: '72/75',
+    printRun: 75,
+    confidence: { set: 0.99, subset: 0.98, character: 0.99, parallel: 0.72, serial: 0.97 }
+  }), catalog);
+  assert.equal(chrome75Low.parallel, 'Purple X-Fractor');
+  assert.equal(chrome75Low.parallelCandidates.length, 4);
+  assert.ok(chrome75Low.parallelCandidates.every(p => p.printRun === 75));
+  assert.equal(chrome75Low.parallelCandidates[0].name, 'Purple X-Fractor');
+  assert.ok(chrome75Low.flags.includes('low-parallel-confidence'));
+  assert.ok(chrome75Low.flags.includes('low-ai-confidence'));
+  assert.equal(chrome75Low.needsReview, true);
+
+  // Ambiguous shared /75 guess even with high confidence -> flags low-parallel-confidence
+  const chrome75Ambig = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Black Cat',
+    parallelGuess: 'Purple',
+    serialText: '72/75',
+    printRun: 75
+  }), catalog);
+  assert.equal(chrome75Ambig.parallelCandidates.length, 4);
+  assert.ok(chrome75Ambig.flags.includes('low-parallel-confidence'));
+  assert.equal(chrome75Ambig.needsReview, true);
+
+  // Exact match 'SuperFractor' beats prefix-stripped 'Clawed Chrome — SuperFractor' on /1
+  const chrome1of1 = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Black Cat',
+    parallelGuess: 'SuperFractor',
+    serialText: '1/1',
+    printRun: 1
+  }), catalog);
+  assert.equal(chrome1of1.parallel, 'SuperFractor');
+  assert.equal(chrome1of1.parallelCandidates.length, 2);
+  assert.equal(chrome1of1.flags.includes('low-parallel-confidence'), false);
+  assert.ok(chrome1of1.tags.includes('Alpha #1'));
+  assert.ok(chrome1of1.tags.includes('Bookend'));
+});
+
+test('resolveCardMatch routes Hope Rainbows to D1/D2/D6 and applies Kandy (Numbered Only) soft gate on D3/D5/D7', () => {
+  const catalog = loadRealVaultCatalog();
+
+  // Hope Chrome #138 Moon Girl -> D1 (even unnumbered & even if AI passed displayId 3)
+  const mgChrome = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Moon Girl',
+    parallelGuess: 'Refractor',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.equal(mgChrome.displayId, 1);
+  assert.equal(mgChrome.owner, 'Hope');
+  assert.equal(mgChrome.folder, 'display-1-moon-girl');
+  assert.equal(mgChrome.cardNum, '#138');
+  assert.equal(mgChrome.defaultAction, 'add-custom');
+  assert.equal(mgChrome.needsReview, false);
+
+  // Hope Chrome #110 Devil Dinosaur -> D2
+  const ddChrome = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Devil Dinosaur',
+    parallelGuess: 'Gold Refractor',
+    serialText: '50/50',
+    printRun: 50
+  }), catalog);
+  assert.equal(ddChrome.displayId, 2);
+  assert.equal(ddChrome.owner, 'Hope');
+  assert.equal(ddChrome.folder, 'display-2-devil-dinosaur');
+  assert.equal(ddChrome.cardNum, '#110');
+  assert.ok(ddChrome.tags.includes('Bookend'));
+  assert.ok(ddChrome.tags.includes('Gold /50'));
+
+  // Hope Neon Moon Girl -> D6 (#177, unnumbered Chrome Neon Etch accepted normally)
+  const mgNeon = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 5,
+    character: 'Moon Girl',
+    parallelGuess: 'Chrome Neon Etch',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.equal(mgNeon.displayId, 6);
+  assert.equal(mgNeon.owner, 'Hope');
+  assert.equal(mgNeon.folder, 'display-1-moon-girl');
+  assert.equal(mgNeon.cardNum, '#177');
+  assert.equal(mgNeon.subset, 'Base Chrome Neon Etch');
+  assert.ok(mgNeon.tags.includes('Chrome Neon Etch'));
+  assert.equal(mgNeon.defaultAction, 'add-custom');
+  assert.equal(mgNeon.needsReview, false);
+
+  // Hope Sapphire Devil Dinosaur -> D6 (#110)
+  const ddSapphire = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel Sapphire',
+    displayId: 7,
+    character: 'Devil Dinosaur',
+    parallelGuess: 'Base Sapphire',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.equal(ddSapphire.displayId, 6);
+  assert.equal(ddSapphire.owner, 'Hope');
+  assert.equal(ddSapphire.folder, 'display-1-moon-girl');
+  assert.equal(ddSapphire.cardNum, '#110');
+  assert.equal(ddSapphire.defaultAction, 'add-custom');
+  assert.equal(ddSapphire.needsReview, false);
+
+  // Kandy (Numbered Only) soft gate on D3, D5, D7
+  for (const [setName, displayId, character, parallelGuess] of [
+    ['2026 Topps Chrome Marvel', 3, 'Wolverine', 'Refractor'],
+    ['2026 Topps Neon Marvel', 5, 'Daredevil', 'Rainbow Foil'],
+    ['2026 Topps Chrome Marvel Sapphire', 7, 'Spider-Man', 'Base Sapphire']
+  ]) {
+    const res = resolveCardMatch(makeAiResult({
+      setName,
+      displayId,
+      character,
+      parallelGuess,
+      serialText: 'Unnumbered',
+      printRun: null
+    }), catalog);
+    assert.equal(res.displayId, displayId);
+    assert.equal(res.defaultAction, 'skip-unnumbered-base');
+    assert.equal(res.needsReview, true);
+    assert.ok(res.flags.includes('unnumbered-kandy-base'));
+  }
+});
+
+test('resolveCardMatch matches Artist/Voice Autographs, landscape sets, NotKnown, graded slabs, filename conflicts, and keeps zero GBP fields', () => {
+  const catalog = loadRealVaultCatalog();
+
+  // Artist Autograph D125 Whilce Portacio -> #AA-WP Daredevil & Bullseye + deterministic Black /10
+  const auto = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 125,
+    subsetName: 'Authentic Marvel Comic Book Artist Autographs',
+    character: 'Daredevil',
+    artist: 'Whilce Portacio',
+    parallelGuess: 'Black Refractor',
+    serialText: '08/10',
+    printRun: 10
+  }), catalog);
+  assert.equal(auto.cardNum, '#AA-WP');
+  assert.equal(auto.character, 'Daredevil & Bullseye');
+  assert.equal(auto.artist, 'Whilce Portacio');
+  assert.equal(auto.parallel, 'Authentic Marvel Comic Book Artist Autographs — Black Refractor');
+  assert.ok(auto.tags.includes('Autograph'));
+  assert.ok(auto.tags.includes('Ultra Rare'));
+  assert.ok(auto.tags.includes('/10 Hit'));
+  assert.equal(auto.checklistMatch, true);
+
+  // Manga Madness Autograph D212 (shared artist Rose Besch disambiguated by character Scarlet Witch)
+  const mma = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 212,
+    subsetName: 'Manga Madness Autograph Variation',
+    character: 'Scarlet Witch',
+    artist: 'Rose Besch',
+    parallelGuess: 'Manga Madness Autograph Variation',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.equal(mma.cardNum, '#MMA-3');
+  assert.equal(mma.character, 'Scarlet Witch');
+  assert.equal(mma.artist, 'Rose Besch');
+  assert.equal(mma.checklistMatch, true);
+
+  // Voice Actor Auto D213 Charlie Cox -> #SVA-CC Daredevil
+  const sva = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 213,
+    subsetName: 'Friendly Neighborhood Spider-Man Voice Actor Autos',
+    character: '',
+    artist: 'Charlie Cox',
+    parallelGuess: 'Friendly Neighborhood Spider-Man Voice Actor Autos',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.equal(sva.cardNum, '#SVA-CC');
+  assert.equal(sva.character, 'Daredevil');
+  assert.equal(sva.checklistMatch, true);
+
+  // 1-UP D206 landscape + Horizontal & Case Hit tags
+  const oneUp = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 206,
+    subsetName: '1-UP',
+    character: 'Thor & Nova',
+    parallelGuess: '1-UP',
+    serialText: 'Unnumbered',
+    printRun: null,
+    orientation: 'portrait' // even if AI missed orientation, D206 forces landscape
+  }), catalog);
+  assert.equal(oneUp.cardNum, '#1UP-9');
+  assert.equal(oneUp.orientation, 'landscape');
+  assert.ok(oneUp.tags.includes('Horizontal'));
+  assert.ok(oneUp.tags.includes('Case Hit'));
+  assert.ok(oneUp.tags.includes('Neon'));
+
+  // Booklet D214 landscape
+  const booklet = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 214,
+    subsetName: 'Giant-Sized Booklet Autographs',
+    character: 'Mister Fantastic',
+    artist: 'Bella Rachlin',
+    parallelGuess: 'Giant-Sized Booklet Autographs',
+    serialText: 'Unnumbered',
+    printRun: null,
+    orientation: 'portrait'
+  }), catalog);
+  assert.equal(booklet.orientation, 'landscape');
+  assert.ok(booklet.tags.includes('Horizontal'));
+  assert.ok(booklet.tags.includes('Autograph'));
+
+  // Unidentified character -> NotKnown, checklistMatch false, needsReview true
+  const unknown = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Zorgblax The Nonexistent',
+    serialText: '12/50',
+    printRun: 50,
+    parallelGuess: 'Gold Refractor'
+  }), catalog);
+  assert.equal(unknown.character, 'NotKnown');
+  assert.equal(unknown.checklistMatch, false);
+  assert.equal(unknown.needsReview, true);
+  assert.ok(unknown.flags.includes('character-unidentified'));
+
+  // Filename serial conflict: visual read preserved, conflict surfaced
+  const conflict = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 101,
+    subsetName: 'Fanfare',
+    character: 'Wolverine',
+    parallelGuess: 'Fanfare — Gold Speckle Refractor',
+    serialText: '48/50',
+    printRun: 50
+  }), catalog, { sourceFilename: 'Fanfare Wolverine 40_50.JPG' });
+  assert.equal(conflict.cardNum, '#FF-49');
+  assert.equal(conflict.serial, '48/50');
+  assert.equal(conflict.printRun, 50);
+  assert.match(conflict.filenameConflict, /40\/50.*48\/50/);
+  assert.ok(conflict.flags.includes('filename-conflict'));
+  assert.equal(conflict.needsReview, true);
+
+  // Graded slab -> skip-user + needsReview
+  const slab = resolveCardMatch(makeAiResult({
+    caseType: 'graded-slab',
+    serialText: '12/50',
+    printRun: 50,
+    parallelGuess: 'Gold Refractor'
+  }), catalog);
+  assert.equal(slab.defaultAction, 'skip-user');
+  assert.equal(slab.needsReview, true);
+  assert.ok(slab.flags.includes('graded-slab'));
+
+  // Strict money-free separation
+  const serialized = JSON.stringify(conflict);
+  assert.equal('valLow' in conflict, false);
+  assert.equal('valHigh' in conflict, false);
+  assert.equal(serialized.includes('£'), false);
 });
