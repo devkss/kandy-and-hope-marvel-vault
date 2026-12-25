@@ -5878,7 +5878,7 @@
         importBtn.textContent = '⏳ Opening Studio...';
         try {
           const ver = encodeURIComponent(APP_VERSION.replace(/^V/i, ''));
-          const mod = await import('./js/importer/studio.js?v=' + ver);
+          const mod = await import('./importer/studio.js?v=' + ver);
           if (mod && typeof mod.openImportStudio === 'function') {
             await mod.openImportStudio();
           } else {

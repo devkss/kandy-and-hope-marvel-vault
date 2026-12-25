@@ -4087,7 +4087,7 @@ body.dark-vault .add-validation-box.is-warn { color: #fde047; }
   transform: translateY(-1px);
 }
 .import-qtab.active {
-  background: linear-gradient(135deg, #6d28d9, #0891b2);
+  background: linear-gradient(135deg, #6d28d9, #0e7490);
   color: #ffffff;
   border-color: transparent;
 }

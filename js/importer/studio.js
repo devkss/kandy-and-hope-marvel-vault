@@ -23,7 +23,8 @@ import {
   ensureOpenCvLoaded,
   preparePreviewForIdentify,
   processCardImage,
-  mountCropEditorCanvas
+  mountCropEditorCanvas,
+  transformNormalizedBox
 } from './vision-crop.js';
 import { commitImportBatch } from './github-batch.js';
 
@@ -83,6 +84,10 @@ const el = {};
 
 function getBridge() {
   return globalThis.window?.VAULT_IMPORT_BRIDGE || null;
+}
+
+function isRealVaultCard(card) {
+  return Boolean(card && card.id && card.folder && card.baseFilename);
 }
 
 function escHtml(value) {
@@ -742,7 +747,7 @@ function mountEditorForItem(item) {
     canvas: el['import-crop-canvas'],
     sourceCanvas: rotCanvas,
     initialQuadPx: initialQuad,
-    serialBoxNorm: item.aiResult?.serialBox || null,
+    serialBoxNorm: transformNormalizedBox(item.aiResult?.serialBox, item.rotationDeg || 0),
     onQuadChange: (nextQuad) => {
       item.customQuadPx = nextQuad;
       item.useFullImage = false;
@@ -817,7 +822,7 @@ async function reprocessItemImage(item, { resetCropQuad = false } = {}) {
 function populateExistingMatchPanel(item) {
   const wrap = el['import-existing-match'];
   if (!wrap) return;
-  const matched = item.matchedCard;
+  const matched = isRealVaultCard(item.matchedCard) ? item.matchedCard : null;
   if (!matched) {
     wrap.hidden = true;
     return;
@@ -899,7 +904,7 @@ function renderAdvisories(item) {
 function syncActionSelectOptions(item) {
   const sel = el['import-ed-action'];
   if (!sel) return;
-  const hasMatch = Boolean(item.matchedCard && item.matchedCard.id);
+  const hasMatch = isRealVaultCard(item.matchedCard);
   const fillOpt = sel.querySelector('option[value="fill-slot"]');
   const replaceOpt = sel.querySelector('option[value="replace-photo"]');
   if (fillOpt) fillOpt.disabled = !hasMatch;
@@ -1040,8 +1045,8 @@ function renderSkippedPane() {
 
   wrap.innerHTML = list
     .map((it) => {
-      const matched = it.matchedCard;
-      const canReplace = Boolean(matched && matched.id && it.file && !it.layer0Skipped);
+      const matched = isRealVaultCard(it.matchedCard) ? it.matchedCard : null;
+      const canReplace = Boolean(matched && it.file && !it.layer0Skipped);
       const canReview = Boolean(it.file && !it.layer0Skipped);
       const reason = it.skipReason || it.duplicateReason || `Skipped (${it.action})`;
       return `
@@ -1084,6 +1089,11 @@ async function promoteSkippedItemToReview(uid, forReplacePhoto) {
   const item = items.find((it) => it.uid === uid);
   if (!item) return;
 
+  // Clear any pending drag-debounce timer before awaiting reprocessItemImage
+  destroyCropEditor();
+
+  const realMatch = isRealVaultCard(item.matchedCard) ? item.matchedCard : null;
+
   // Layer 1 SHA-256 skips never decoded/cropped the source image — decode on demand if owner explicitly overrides.
   if (!item.sourceCanvas && item.file) {
     setCommitStatus(`Preparing ${item.sourceFilename} for review...`, '');
@@ -1092,15 +1102,15 @@ async function promoteSkippedItemToReview(uid, forReplacePhoto) {
       item.sourceCanvas = prep.sourceCanvas;
       if (!item.aiResult) {
         item.aiResult = {
-          setName: item.matchedCard?.set || item.setName || 'Unknown',
-          displayId: item.matchedCard?.display || item.displayId || null,
-          subsetName: item.matchedCard?.subset || null,
-          character: item.matchedCard?.character || null,
-          artist: item.matchedCard?.artist || null,
-          parallelGuess: item.matchedCard?.parallel || null,
-          serialText: item.matchedCard?.serial || null,
-          printRun: item.matchedCard?.printRun || null,
-          orientation: item.matchedCard?.orientation || 'portrait',
+          setName: realMatch?.set || item.setName || 'Unknown',
+          displayId: realMatch?.display || item.displayId || null,
+          subsetName: realMatch?.subset || null,
+          character: realMatch?.character || null,
+          artist: realMatch?.artist || null,
+          parallelGuess: realMatch?.parallel || null,
+          serialText: realMatch?.serial || null,
+          printRun: realMatch?.printRun || null,
+          orientation: realMatch?.orientation || 'portrait',
           rotationDegrees: 0,
           caseType: 'raw',
           cardBox: null,
@@ -1109,15 +1119,15 @@ async function promoteSkippedItemToReview(uid, forReplacePhoto) {
           confidence: {}
         };
       }
-      if (item.matchedCard) {
-        item.setName = item.matchedCard.set || item.setName;
-        item.displayId = item.matchedCard.display || item.displayId;
-        item.cardNum = item.matchedCard.cardNum || item.cardNum;
-        item.character = item.matchedCard.character || item.character;
-        item.artist = item.matchedCard.artist || item.artist;
-        item.parallel = item.matchedCard.parallel || item.parallel;
-        item.serial = item.matchedCard.serial || item.serial;
-        item.orientation = item.matchedCard.orientation || item.orientation;
+      if (realMatch) {
+        item.setName = realMatch.set || item.setName;
+        item.displayId = realMatch.display || item.displayId;
+        item.cardNum = realMatch.cardNum || item.cardNum;
+        item.character = realMatch.character || item.character;
+        item.artist = realMatch.artist || item.artist;
+        item.parallel = realMatch.parallel || item.parallel;
+        item.serial = realMatch.serial || item.serial;
+        item.orientation = realMatch.orientation || item.orientation;
       }
       await reprocessItemImage(item);
       setCommitStatus('', '');
@@ -1127,10 +1137,10 @@ async function promoteSkippedItemToReview(uid, forReplacePhoto) {
     }
   }
 
-  if (forReplacePhoto && item.matchedCard) {
+  if (forReplacePhoto && realMatch) {
     item.action = 'replace-photo';
   } else if (SKIP_ACTIONS.has(item.action)) {
-    item.action = item.matchedCard && getBridge()?.isCardMissing(item.matchedCard) ? 'fill-slot' : 'add-custom';
+    item.action = realMatch && getBridge()?.isCardMissing(realMatch) ? 'fill-slot' : 'add-custom';
   }
   item.bucket = 'review';
   activeReviewItemId = item.uid;
@@ -1469,7 +1479,7 @@ async function runBatchPipeline(selectedFiles) {
         originalSkipAction = 'skip-duplicate';
         duplicateStatus = layer3.duplicateStatus;
         duplicateReason = layer3.reason;
-        matchedCard = layer3.matchedCard;
+        matchedCard = layer3.tier === 'within-batch' ? null : (isRealVaultCard(layer3.matchedCard) ? layer3.matchedCard : null);
       } else if (layer2.matched) {
         bucket = 'review';
         needsReview = true;
@@ -1477,18 +1487,21 @@ async function runBatchPipeline(selectedFiles) {
         originalSkipAction = 'skip-duplicate';
         duplicateStatus = layer2.duplicateStatus;
         duplicateReason = layer2.reason;
-        matchedCard = layer2.matchedCard;
+        matchedCard = isRealVaultCard(layer2.matchedCard) ? layer2.matchedCard : null;
       } else {
         if (layer3.tier === 'D') {
-          action = 'fill-slot';
+          const isSoftSkip = (match.flags || []).includes('graded-slab') || (match.flags || []).includes('unnumbered-kandy-base');
+          if (!isSoftSkip) {
+            action = 'fill-slot';
+          }
           duplicateStatus = layer3.duplicateStatus;
           duplicateReason = layer3.reason;
-          matchedCard = layer3.matchedCard;
+          matchedCard = isRealVaultCard(layer3.matchedCard) ? layer3.matchedCard : null;
           infoPill = layer3.infoPill;
         } else if (layer3.tier === 'E') {
           duplicateStatus = layer3.duplicateStatus;
           duplicateReason = layer3.reason;
-          matchedCard = layer3.matchedCard;
+          matchedCard = isRealVaultCard(layer3.matchedCard) ? layer3.matchedCard : null;
           infoPill = layer3.infoPill;
         }
         bucket = needsReview ? 'review' : 'ready';

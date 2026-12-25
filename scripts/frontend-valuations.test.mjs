@@ -1110,3 +1110,42 @@ test('All V1.24 release version markers match across index.html (7), js/app.js (
   assert.ok(designMd.includes('js/import-manifest.json'), 'DESIGN.md must document js/import-manifest.json');
   assert.ok(designMd.includes('scripts/build-cf-output.mjs'), 'DESIGN.md must document scripts/build-cf-output.mjs');
 });
+
+test('Task 7 review fixes: relative studio import, real-vault-card guard, rotated serialBox, soft-skip precedence, reprocess timer cleanup, and WCAG active tab contrast', () => {
+  const appJs = fs.readFileSync(path.join(process.cwd(), 'js', 'app.js'), 'utf8');
+  const studioJs = fs.readFileSync(path.join(process.cwd(), 'js', 'importer', 'studio.js'), 'utf8');
+  const css = fs.readFileSync(path.join(process.cwd(), 'css', 'styles.css'), 'utf8');
+
+  // 1. Dynamic import inside js/app.js resolves relative to js/app.js (not index.html)
+  assert.ok(appJs.includes("import('./importer/studio.js?v='"), 'js/app.js must import ./importer/studio.js?v=');
+  assert.equal(appJs.includes('./js/importer/studio.js'), false, 'js/app.js must not import ./js/importer/studio.js');
+
+  // 2. isRealVaultCard guard + within-batch sets matchedCard = null
+  assert.match(studioJs, /function\s+isRealVaultCard\s*\(\s*card\s*\)\s*\{\s*return\s+Boolean\(\s*card\s*&&\s*card\.id\s*&&\s*card\.folder\s*&&\s*card\.baseFilename\s*\)/);
+  assert.match(studioJs, /matchedCard\s*=\s*layer3\.tier\s*===\s*'within-batch'\s*\?\s*null\s*:/);
+  assert.match(studioJs, /function\s+populateExistingMatchPanel[\s\S]{0,200}isRealVaultCard\(item\.matchedCard\)/);
+  assert.match(studioJs, /function\s+syncActionSelectOptions[\s\S]{0,200}isRealVaultCard\(item\.matchedCard\)/);
+  assert.match(studioJs, /function\s+renderSkippedPane[\s\S]{0,600}isRealVaultCard\(it\.matchedCard\)/);
+
+  // 3. Rotated serialBoxNorm passed to mountCropEditorCanvas
+  assert.match(studioJs, /import\s*\{[^}]*\btransformNormalizedBox\b[^}]*\}\s*from\s*'\.\/vision-crop\.js'/);
+  assert.match(studioJs, /serialBoxNorm:\s*transformNormalizedBox\(item\.aiResult\?\.serialBox,\s*item\.rotationDeg\s*\|\|\s*0\)/);
+
+  // 4. Tier D does not override graded-slab or unnumbered-kandy-base soft-skip defaults
+  assert.match(
+    studioJs,
+    /if\s*\(layer3\.tier\s*===\s*'D'\)\s*\{[\s\S]{0,260}graded-slab[\s\S]{0,120}unnumbered-kandy-base[\s\S]{0,120}if\s*\(!isSoftSkip\)\s*\{\s*action\s*=\s*'fill-slot';\s*\}/
+  );
+
+  // 5. promoteSkippedItemToReview cancels pending crop editor / debounce timer before awaiting reprocessItemImage
+  assert.match(
+    studioJs,
+    /async\s+function\s+promoteSkippedItemToReview[\s\S]{0,260}destroyCropEditor\(\);[\s\S]*?await\s+reprocessItemImage\(item\)/
+  );
+
+  // 6. Active queue tab gradient uses #0e7490 (WCAG AA >= 4.5:1 on white)
+  const activeTabRule = css.match(/\.import-qtab\.active\s*\{[^}]*\}/);
+  assert.ok(activeTabRule, '.import-qtab.active rule must exist in css/styles.css');
+  assert.ok(activeTabRule[0].includes('#0e7490'), '.import-qtab.active must use #0e7490');
+  assert.equal(activeTabRule[0].includes('#0891b2'), false, '.import-qtab.active must not use #0891b2');
+});
