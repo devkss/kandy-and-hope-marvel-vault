@@ -24,6 +24,17 @@ import {
   checkLayer3And4Canonical,
   pruneImportManifest
 } from '../js/importer/dedupe.js';
+import {
+  getSetAbbreviation,
+  sanitizeCharacterForFilename,
+  formatSafeSerial,
+  buildStandardExportFilename,
+  escapeXml,
+  buildImportXmlManifest,
+  formatManifestFilename,
+  downloadXmlManifest,
+  writeApprovedOutputsToFolder
+} from '../js/importer/xml-export.js';
 
 const TEST_PAT = 'ghp_secretTestOwnerToken1234567890';
 const TEST_GEMINI_KEY = 'AIzaSyFakeSecretGeminiKeyValue987654321';
@@ -1611,4 +1622,369 @@ test('Task 3 review fix: real VAULT_CARDS match official checklist-ref.json name
   }
 
   assert.deepEqual(collisions, [], `Expected 0 false-positive parallel collisions, found: ${JSON.stringify(collisions)}`);
+});
+
+// ============================================================================
+// Task 4: Standardized Filename Builder & XML Manifest Exporter (js/importer/xml-export.js)
+// ============================================================================
+
+test('getSetAbbreviation maps Chrome, Neon, Sapphire, and unknown sets deterministically', () => {
+  assert.equal(getSetAbbreviation('2026 Topps Chrome Marvel'), 'TCM26');
+  assert.equal(getSetAbbreviation('2026 Topps Neon Marvel'), 'TNM26');
+  assert.equal(getSetAbbreviation('2026 Topps Chrome Marvel Sapphire'), 'TCS26');
+  assert.equal(getSetAbbreviation('2026 Topps Chrome Sapphire Marvel Comics'), 'TCS26');
+  assert.equal(getSetAbbreviation(''), 'UNK26');
+  assert.equal(getSetAbbreviation('Some Other Set'), 'UNK26');
+  assert.equal(getSetAbbreviation(null), 'UNK26');
+});
+
+test('sanitizeCharacterForFilename enforces §10.2 character naming rules', () => {
+  assert.equal(sanitizeCharacterForFilename('Black Cat'), 'BlackCat');
+  assert.equal(sanitizeCharacterForFilename('Ultimate Wolverine'), 'UltimateWolverine');
+  assert.equal(sanitizeCharacterForFilename('Ghost-Spider'), 'Ghost-Spider');
+  assert.equal(sanitizeCharacterForFilename('She-Hulk'), 'She-Hulk');
+  assert.equal(sanitizeCharacterForFilename('X-23'), 'X-23');
+  assert.equal(sanitizeCharacterForFilename('Thor & Nova'), 'Thor-Nova');
+  assert.equal(sanitizeCharacterForFilename('Daredevil & Bullseye'), 'Daredevil-Bullseye');
+  assert.equal(sanitizeCharacterForFilename('Daredevil / Bullseye'), 'Daredevil-Bullseye');
+  assert.equal(sanitizeCharacterForFilename('SP//dr'), 'SPdr');
+  assert.equal(sanitizeCharacterForFilename('U.S. Agent'), 'USAgent');
+  assert.equal(sanitizeCharacterForFilename("Hallows' Eve"), 'HallowsEve');
+  assert.equal(sanitizeCharacterForFilename(''), 'NotKnown');
+  assert.equal(sanitizeCharacterForFilename('   '), 'NotKnown');
+  assert.equal(sanitizeCharacterForFilename(null), 'NotKnown');
+  assert.equal(sanitizeCharacterForFilename('NotKnown'), 'NotKnown');
+  assert.equal(sanitizeCharacterForFilename('Not Known'), 'NotKnown');
+});
+
+test('formatSafeSerial formats numbered serials and omits unnumbered', () => {
+  assert.equal(formatSafeSerial('72/75'), '72_75');
+  assert.equal(formatSafeSerial('08/10'), '08_10');
+  assert.equal(formatSafeSerial('071/250'), '071_250');
+  assert.equal(formatSafeSerial('Unnumbered'), '');
+  assert.equal(formatSafeSerial(''), '');
+  assert.equal(formatSafeSerial(null), '');
+});
+
+test('buildStandardExportFilename builds §10.2 filenames, omits unnumbered serial, and breaks collisions', () => {
+  assert.equal(
+    buildStandardExportFilename({
+      setName: '2026 Topps Chrome Marvel',
+      cardNum: '#FF-50',
+      character: 'Wolverine',
+      serial: '40/50'
+    }),
+    'TCM26_FF-50_Wolverine_40_50.webp'
+  );
+
+  assert.equal(
+    buildStandardExportFilename({
+      setName: '2026 Topps Neon Marvel',
+      cardNum: '#1UP-9',
+      character: 'Thor & Nova',
+      serial: 'Unnumbered'
+    }),
+    'TNM26_1UP-9_Thor-Nova.webp'
+  );
+
+  assert.equal(
+    buildStandardExportFilename({
+      setName: '2026 Topps Chrome Marvel Sapphire',
+      cardNum: '#IS-1',
+      character: '',
+      serial: null
+    }),
+    'TCS26_IS-1_NotKnown.webp'
+  );
+
+  const used = new Set();
+  const f1 = buildStandardExportFilename({
+    setName: '2026 Topps Neon Marvel',
+    cardNum: '#177',
+    character: 'Moon Girl',
+    parallel: 'Base Card',
+    serial: 'Unnumbered'
+  }, used);
+  const f2 = buildStandardExportFilename({
+    setName: '2026 Topps Neon Marvel',
+    cardNum: '#177',
+    character: 'Moon Girl',
+    parallel: 'Chrome Neon Etch',
+    serial: 'Unnumbered'
+  }, used);
+  const f3 = buildStandardExportFilename({
+    setName: '2026 Topps Neon Marvel',
+    cardNum: '#177',
+    character: 'Moon Girl',
+    parallel: 'Chrome Neon Etch',
+    serial: 'Unnumbered'
+  }, used);
+  const f4 = buildStandardExportFilename({
+    setName: '2026 Topps Neon Marvel',
+    cardNum: '#177',
+    character: 'Moon Girl',
+    parallel: '',
+    serial: 'Unnumbered'
+  }, used);
+
+  assert.equal(f1, 'TNM26_177_MoonGirl.webp');
+  assert.equal(f2, 'TNM26_177_MoonGirl_chrome-neon-etch.webp');
+  assert.equal(f3, 'TNM26_177_MoonGirl_2.webp');
+  assert.equal(f4, 'TNM26_177_MoonGirl_3.webp');
+  assert.equal(used.size, 4);
+  assert.equal(used.has('tnm26_177_moongirl.webp'), true);
+});
+
+test('escapeXml escapes all 5 XML special characters', () => {
+  assert.equal(
+    escapeXml(`A & B <tag attr="x" single='y'>`),
+    'A &amp; B &lt;tag attr=&quot;x&quot; single=&apos;y&apos;&gt;'
+  );
+  assert.equal(escapeXml(null), '');
+  assert.equal(escapeXml(101), '101');
+});
+
+test('buildImportXmlManifest produces §10.2 XML for committed and compact skipped rows with strict escaping', () => {
+  const records = [
+    {
+      action: 'add-custom',
+      vaultId: 'custom-101-ff-50-wolverine-gold-speckle-40-50-k9x2a',
+      matchedVaultId: '',
+      owner: 'Kandy',
+      displayId: 101,
+      displayTitle: 'Fanfare',
+      vaultFolder: 'display-4-chrome-inserts',
+      setName: '2026 Topps Chrome Marvel',
+      cardNum: '#FF-50',
+      character: 'Wolverine',
+      artist: '',
+      subset: 'Fanfare',
+      parallel: 'Fanfare — Gold Speckle Refractor',
+      serial: '40/50',
+      printRun: 50,
+      orientation: 'portrait',
+      format: 'All Formats',
+      pullOdds: '1:591 Hobby / 1:2,119 Mega / 1:3,393 Blaster',
+      vaultImagePath: 'assets/cards/display-4-chrome-inserts/custom_d101_ff-50_wolverine_40-50_k9x2a.webp',
+      vaultThumbPath: 'assets/thumbs/display-4-chrome-inserts/custom_d101_ff-50_wolverine_40-50_k9x2a.webp',
+      sourceFilename: 'Fanfare Wolverine 40_50.JPG',
+      sourceSha256: 'e3b0c442',
+      cropDHash: 'f0e1d2c3b4a59687',
+      confidence: { overall: 0.96, crop: 0.95, set: 0.99, subset: 0.98, character: 0.99, parallel: 0.94, serial: 0.97 },
+      duplicateStatus: 'none',
+      skipReason: ''
+    },
+    {
+      action: 'skip-sha256',
+      vaultId: 'should-be-blank-when-skipped',
+      matchedVaultId: 'd3-r5c5',
+      owner: 'Kandy',
+      displayId: 3,
+      displayTitle: "Kandy's Chrome & Base <Cards>",
+      vaultFolder: 'display-3-chrome-hits',
+      setName: '2026 Topps Chrome Marvel',
+      cardNum: '#13',
+      character: 'Black Cat',
+      artist: '',
+      subset: 'Base Parallel',
+      parallel: 'Purple X-Fractor',
+      serial: '72/75',
+      printRun: 75,
+      orientation: 'portrait',
+      format: '',
+      pullOdds: '',
+      sourceFilename: 'Black Cat "72_75" & copy.JPG',
+      sourceSha256: '9f86d081',
+      cropDHash: '',
+      confidence: {},
+      duplicateStatus: 'exact-file-hash',
+      skipReason: 'Exact file already imported for d3-r5c5 (Black Cat #13 72/75) <tag & "quote">'
+    }
+  ];
+
+  const xml = buildImportXmlManifest(records, {
+    sourceFolder: 'Chrome & "Neon" <Top>',
+    generatedAt: '2026-12-23T10:30:00Z'
+  });
+
+  assert.equal(xml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'), true);
+  assert.match(
+    xml,
+    /<VaultCardImport version="1\.0" generatedAt="2026-12-23T10:30:00Z" sourceFolder="Chrome &amp; &quot;Neon&quot; &lt;Top&gt;" totalProcessed="2" committed="1" skipped="1">/
+  );
+  assert.match(xml, /<Action>add-custom<\/Action>/);
+  assert.match(xml, /<VaultId>custom-101-ff-50-wolverine-gold-speckle-40-50-k9x2a<\/VaultId>/);
+  assert.match(xml, /<SetAbbreviation>TCM26<\/SetAbbreviation>/);
+  assert.match(xml, /<CardId>#FF-50<\/CardId>/);
+  assert.match(xml, /<SerialSafe>40_50<\/SerialSafe>/);
+  assert.match(xml, /<ExportFilename>TCM26_FF-50_Wolverine_40_50\.webp<\/ExportFilename>/);
+  assert.match(
+    xml,
+    /<Confidence overall="0\.96" crop="0\.95" set="0\.99" subset="0\.98" character="0\.99" parallel="0\.94" serial="0\.97" \/>/
+  );
+
+  // Compact audit row checks
+  assert.match(xml, /<Action>skip-sha256<\/Action>/);
+  assert.match(xml, /<MatchedVaultId>d3-r5c5<\/MatchedVaultId>/);
+  assert.match(xml, /<DisplayTitle>Kandy&apos;s Chrome &amp; Base &lt;Cards&gt;<\/DisplayTitle>/);
+  assert.match(xml, /<SourceFilename>Black Cat &quot;72_75&quot; &amp; copy\.JPG<\/SourceFilename>/);
+  assert.match(
+    xml,
+    /<SkipReason>Exact file already imported for d3-r5c5 \(Black Cat #13 72\/75\) &lt;tag &amp; &quot;quote&quot;&gt;<\/SkipReason>/
+  );
+  assert.match(
+    xml,
+    /<Confidence overall="" crop="" set="" subset="" character="" parallel="" serial="" \/>/
+  );
+  assert.equal(xml.includes('should-be-blank-when-skipped'), false);
+  assert.equal(xml.includes('</VaultCardImport>'), true);
+
+  // Verify no unescaped ampersands anywhere in XML
+  assert.equal(/&(?!amp;|lt;|gt;|quot;|apos;)/.test(xml), false);
+});
+
+test('formatManifestFilename builds UTC vault-import-YYYYMMDD-HHMMSS.xml name and downloadXmlManifest triggers Blob download', () => {
+  const name = formatManifestFilename(new Date('2026-12-23T10:30:05Z'));
+  assert.equal(name, 'vault-import-20261223-103005.xml');
+
+  const origDoc = globalThis.document;
+  const origCreate = globalThis.URL.createObjectURL;
+  const origRevoke = globalThis.URL.revokeObjectURL;
+  let clickedLink = null;
+  let revokedUrl = null;
+  let capturedBlob = null;
+
+  globalThis.URL.createObjectURL = (blob) => {
+    capturedBlob = blob;
+    return 'blob:mock-xml-url';
+  };
+  globalThis.URL.revokeObjectURL = (url) => {
+    revokedUrl = url;
+  };
+  globalThis.document = {
+    body: {
+      appendChild() {}
+    },
+    createElement(tag) {
+      assert.equal(tag, 'a');
+      return {
+        style: {},
+        click() { clickedLink = { href: this.href, download: this.download }; },
+        remove() {}
+      };
+    }
+  };
+  try {
+    downloadXmlManifest('<VaultCardImport version="1.0" />', name);
+    assert.deepEqual(clickedLink, { href: 'blob:mock-xml-url', download: name });
+    assert.equal(capturedBlob instanceof Blob, true);
+    assert.equal(revokedUrl === null || revokedUrl === 'blob:mock-xml-url', true);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.URL.createObjectURL = origCreate;
+    globalThis.URL.revokeObjectURL = origRevoke;
+  }
+
+  assert.throws(
+    () => buildImportXmlManifest([{ action: 'bad-action' }]),
+    /Unsupported XML manifest Action/
+  );
+  assert.throws(
+    () => buildImportXmlManifest([{ action: 'skip-user', duplicateStatus: 'bad-status' }]),
+    /Unsupported XML manifest DuplicateStatus/
+  );
+});
+
+test('writeApprovedOutputsToFolder writes .webp strictly for approved records with fullBlob plus XML manifest', async () => {
+  const writes = [];
+  const mockDirHandle = {
+    async getFileHandle(name, opts) {
+      assert.deepEqual(opts, { create: true });
+      const entry = { name, chunks: [], closed: false };
+      writes.push(entry);
+      return {
+        async createWritable() {
+          return {
+            async write(data) { entry.chunks.push(data); },
+            async close() { entry.closed = true; }
+          };
+        }
+      };
+    }
+  };
+
+  const fakeBlob = (tag) => ({ tag });
+  const records = [
+    {
+      action: 'add-custom',
+      setName: '2026 Topps Chrome Marvel',
+      cardNum: '#FF-50',
+      character: 'Wolverine',
+      serial: '40/50',
+      fullBlob: fakeBlob('wolverine')
+    },
+    {
+      action: 'fill-slot',
+      setName: '2026 Topps Chrome Marvel',
+      cardNum: '#138',
+      character: 'Moon Girl',
+      serial: '1/1',
+      fullBlob: fakeBlob('moongirl')
+    },
+    {
+      action: 'replace-photo',
+      setName: '2026 Topps Neon Marvel',
+      cardNum: '#1UP-9',
+      character: 'Thor & Nova',
+      serial: 'Unnumbered',
+      fullBlob: fakeBlob('thornova')
+    },
+    {
+      action: 'add-custom',
+      setName: '2026 Topps Chrome Marvel',
+      cardNum: '#99',
+      character: 'Iron Man',
+      serial: '12/50'
+      // missing fullBlob -> must NOT fail or write
+    },
+    {
+      action: 'skip-sha256',
+      setName: '2026 Topps Chrome Marvel',
+      cardNum: '#13',
+      character: 'Black Cat',
+      serial: '72/75',
+      fullBlob: fakeBlob('MUST_NOT_WRITE_SHA')
+    },
+    {
+      action: 'skip-duplicate',
+      setName: '2026 Topps Chrome Marvel',
+      cardNum: '#14',
+      character: 'Storm',
+      serial: '10/25',
+      fullBlob: fakeBlob('MUST_NOT_WRITE_DUP')
+    },
+    {
+      action: 'skip-user',
+      setName: '2026 Topps Chrome Marvel',
+      cardNum: '#15',
+      character: 'Rogue',
+      serial: 'Unnumbered',
+      fullBlob: fakeBlob('MUST_NOT_WRITE_USER')
+    }
+  ];
+
+  const xml = '<VaultCardImport version="1.0" />';
+  const xmlName = 'vault-import-20261223-103005.xml';
+  const result = await writeApprovedOutputsToFolder(mockDirHandle, records, xml, xmlName);
+
+  assert.deepEqual(result, { writtenFiles: 3, xmlWritten: true });
+  assert.deepEqual(writes.map(w => w.name), [
+    'TCM26_FF-50_Wolverine_40_50.webp',
+    'TCM26_138_MoonGirl_1_1.webp',
+    'TNM26_1UP-9_Thor-Nova.webp',
+    xmlName
+  ]);
+  assert.equal(writes.every(w => w.closed === true), true);
+  assert.deepEqual(writes[0].chunks[0], { tag: 'wolverine' });
+  assert.equal(writes[3].chunks[0], xml);
 });
