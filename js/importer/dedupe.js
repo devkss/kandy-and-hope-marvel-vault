@@ -124,10 +124,13 @@ function normalizeCardNumKey(cardNum) {
 function normalizeParallelBase(raw) {
   let s = String(raw ?? '').toLowerCase().trim();
   if (!s) return '';
+  s = s.replace(/\([^)]*\)/g, ' ');
   s = s.replace(/[’‘`]/g, "'").replace(/[–—]/g, '-');
   s = s
     .replace(/\bray\s+wave\b/g, 'raywave')
     .replace(/\bxfractor\b/g, 'x fractor')
+    .replace(/\bage\s+of\s+apocalypse\b/g, 'aoa')
+    .replace(/\bautographs\b/g, 'autograph')
     .replace(/[^a-z0-9]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -136,32 +139,57 @@ function normalizeParallelBase(raw) {
 
 function stripGenericFinish(norm) {
   if (!norm) return '';
-  const tokens = norm.split(' ').filter(Boolean);
+  const withoutDieCut = norm.replace(/\bdie\s+cut\b/g, ' ').replace(/\s+/g, ' ').trim();
+  const base = withoutDieCut || norm;
+  const tokens = base.split(' ').filter(Boolean);
   const filtered = tokens.filter(t => !GENERIC_FINISH_TOKENS.has(t));
-  return filtered.length > 0 ? filtered.join(' ') : norm;
+  return filtered.length > 0 ? filtered.join(' ') : base;
 }
 
-function getParallelKeys(parallel, subset) {
+function getParallelKeys(parallel, subset, displayId = null) {
   const base = normalizeParallelBase(parallel);
   const parallelKey = stripGenericFinish(base);
   const subsetKey = normalizeParallelBase(subset);
+  const canStripSubset = Boolean(subsetKey && !NON_STRIPPABLE_SUBSETS.has(subsetKey));
+  const isArtistAutoContext = displayId === 125 || subsetKey.includes('artist autograph');
 
   let parallelSubsetKey = parallelKey;
-  if (subsetKey && !NON_STRIPPABLE_SUBSETS.has(subsetKey) && base.startsWith(`${subsetKey} `)) {
+  if (canStripSubset && base.startsWith(`${subsetKey} `)) {
     const rest = base.slice(subsetKey.length).trim();
+    if (rest) parallelSubsetKey = stripGenericFinish(rest);
+  } else if (isArtistAutoContext && base.startsWith('artist autograph ')) {
+    const rest = base.slice('artist autograph'.length).trim();
     if (rest) parallelSubsetKey = stripGenericFinish(rest);
   }
 
-  return { parallelKey, parallelSubsetKey, subsetKey };
+  const isBaseInsert = canStripSubset && (
+    parallelKey === subsetKey ||
+    parallelSubsetKey === 'base' ||
+    (isArtistAutoContext && parallelKey === 'artist autograph')
+  );
+
+  return { parallelKey, parallelSubsetKey, subsetKey, isBaseInsert };
 }
 
 function areParallelsEquivalent(a, b) {
   if (!a.parallelKey || !b.parallelKey) return false;
   if (a.parallelKey === b.parallelKey) return true;
-  if (a.parallelSubsetKey && b.parallelSubsetKey && a.parallelSubsetKey === b.parallelSubsetKey) {
+  if (
+    a.parallelSubsetKey &&
+    b.parallelSubsetKey &&
+    a.parallelSubsetKey !== 'base' &&
+    a.parallelSubsetKey === b.parallelSubsetKey
+  ) {
+    return true;
+  }
+  if (a.isBaseInsert && b.isBaseInsert && a.subsetKey && b.subsetKey && a.subsetKey === b.subsetKey) {
     return true;
   }
   return false;
+}
+
+function isNonNumericCardNum(cardNumKey) {
+  return Boolean(cardNumKey) && !/^\d+$/.test(cardNumKey);
 }
 
 function normalizeSerialInfo(serial, fallbackPrintRun = null) {
@@ -215,7 +243,11 @@ function normalizeCardRecord(card, statusOverrides = null) {
     : null;
   const cardNumKey = normalizeCardNumKey(card?.cardNum);
   const serialInfo = normalizeSerialInfo(rawSerial, card?.printRun);
-  const { parallelKey, parallelSubsetKey, subsetKey } = getParallelKeys(card?.parallel, card?.subset);
+  const { parallelKey, parallelSubsetKey, subsetKey, isBaseInsert } = getParallelKeys(
+    card?.parallel,
+    card?.subset,
+    displayId
+  );
 
   return {
     card,
@@ -229,7 +261,8 @@ function normalizeCardRecord(card, statusOverrides = null) {
     printRun: serialInfo.printRun,
     parallelKey,
     parallelSubsetKey,
-    subsetKey
+    subsetKey,
+    isBaseInsert
   };
 }
 
@@ -542,12 +575,19 @@ export function checkLayer3And4Canonical(resolvedCard, index, batchRecords = [])
     ? `${incoming.setKey}|${incoming.displayId}|${incoming.cardNumKey}`
     : null;
 
-  // Tier C: unnumbered already owned in same (set, displayId, cardNum, parallel)
+  // Tier C: unnumbered already owned in same (set, displayId, cardNum, parallel),
+  // plus cross-display check against Hope's D6 bonus display for non-numeric insert card prefixes (#PAA-1, #MS-19)
   if (incoming.serialInfo.serialKey === 'unnumbered' && displayKey) {
     const displayOwned = index?.ownedBySetDisplayCard?.get(displayKey) || [];
-    const unnumberedHit = displayOwned.find(
+    let unnumberedHit = displayOwned.find(
       cand => cand.serialInfo.serialKey === 'unnumbered' && areParallelsEquivalent(incoming, cand)
     );
+    if (!unnumberedHit && incoming.displayId !== 6 && isNonNumericCardNum(incoming.cardNumKey)) {
+      const hopeBonusOwned = index?.ownedBySetDisplayCard?.get(`${incoming.setKey}|6|${incoming.cardNumKey}`) || [];
+      unnumberedHit = hopeBonusOwned.find(
+        cand => cand.serialInfo.serialKey === 'unnumbered' && areParallelsEquivalent(incoming, cand)
+      );
+    }
     if (unnumberedHit) {
       return {
         tier: 'C',

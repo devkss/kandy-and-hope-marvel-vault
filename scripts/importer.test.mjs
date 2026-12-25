@@ -1453,3 +1453,162 @@ test('pruneImportManifest removes entries for deleted or non-owned cardIds clean
   assert.equal(Object.keys(manifest.sourceHashes).length, 4);
   assert.equal(Object.keys(manifest.cropDHashes).length, 4);
 });
+
+test('Task 3 review fix: real VAULT_CARDS match official checklist-ref.json names for Tier A and Tier C (incl. D6 bonus inserts)', () => {
+  const catalog = loadRealVaultCatalog();
+  const index = buildVaultDedupeIndex({ cards: catalog.baseCards });
+
+  // 7 numbered owned autographs -> Tier A (needsReview: false), NOT downgraded to Tier B
+  const numberedCases = [
+    { id: 'd3-r1c1', setName: '2026 Topps Chrome Marvel', displayId: 116, subset: 'Marvel Facsimile Autographs', cardNum: '#MF-GR', parallel: 'Marvel Facsimile Autographs — Black Wave Refractor', serial: '10/10', printRun: 10 },
+    { id: 'd3-r1c2', setName: '2026 Topps Chrome Marvel', displayId: 125, subset: 'Authentic Marvel Comic Book Artist Autographs', cardNum: '#AA-SE', parallel: 'Authentic Marvel Comic Book Artist Autographs — Purple Refractor', serial: '16/75', printRun: 75 },
+    { id: 'd3-r1c3', setName: '2026 Topps Chrome Marvel', displayId: 125, subset: 'Authentic Marvel Comic Book Artist Autographs', cardNum: '#AA-RB', parallel: 'Authentic Marvel Comic Book Artist Autographs — Orange Refractor', serial: '14/25', printRun: 25 },
+    { id: 'd3-r1c4', setName: '2026 Topps Chrome Marvel', displayId: 125, subset: 'Authentic Marvel Comic Book Artist Autographs', cardNum: '#AA-MH', parallel: 'Authentic Marvel Comic Book Artist Autographs — Purple Refractor', serial: '30/75', printRun: 75 },
+    { id: 'd3-r1c5', setName: '2026 Topps Chrome Marvel', displayId: 125, subset: 'Authentic Marvel Comic Book Artist Autographs', cardNum: '#AA-SM', parallel: 'Authentic Marvel Comic Book Artist Autographs — Purple Refractor', serial: '07/75', printRun: 75 },
+    { id: 'd3-r1c6', setName: '2026 Topps Chrome Marvel', displayId: 125, subset: 'Authentic Marvel Comic Book Artist Autographs', cardNum: '#AA-JC', parallel: 'Authentic Marvel Comic Book Artist Autographs — Green Refractor', serial: '48/99', printRun: 99 },
+    { id: 'd3-r2c1', setName: '2026 Topps Chrome Marvel', displayId: 125, subset: 'Authentic Marvel Comic Book Artist Autographs', cardNum: '#AA-WP', parallel: 'Authentic Marvel Comic Book Artist Autographs — Black Refractor', serial: '04/10', printRun: 10 }
+  ];
+
+  for (const tc of numberedCases) {
+    const res = checkLayer3And4Canonical(tc, index);
+    assert.equal(res.tier, 'A', `${tc.id} expected Tier A, got ${res.tier} (${res.reason})`);
+    assert.equal(res.duplicateStatus, 'tier-a-exact');
+    assert.equal(res.defaultAction, 'skip-duplicate');
+    assert.equal(res.needsReview, false);
+    assert.equal(res.matchedCard?.id, tc.id);
+  }
+
+  // 5 unnumbered same-display inserts + 2 cross-display Hope D6 bonus Neon inserts -> Tier C
+  const unnumberedCases = [
+    { id: 'd3-r1c7', setName: '2026 Topps Chrome Marvel', displayId: 125, subset: 'Authentic Marvel Comic Book Artist Autographs', cardNum: '#AA-ADI', parallel: 'Authentic Marvel Comic Book Artist Autographs', serial: 'Unnumbered', printRun: null },
+    { id: 'd4-r4c2', setName: '2026 Topps Chrome Marvel', displayId: 110, subset: 'Topps Originals', cardNum: '#TO-03', parallel: 'Topps Originals', serial: 'Unnumbered', printRun: null },
+    { id: 'd4-r4c3', setName: '2026 Topps Chrome Marvel', displayId: 108, subset: 'Varied Visage AoA', cardNum: '#VV-01', parallel: 'Varied Visage AoA', serial: 'Unnumbered', printRun: null },
+    { id: 'd5-r4c8', setName: '2026 Topps Neon Marvel', displayId: 208, subset: 'Neon Heroines', cardNum: '#NH-1', parallel: 'Neon Heroines', serial: 'Unnumbered', printRun: null },
+    { id: 'd5-r5c7', setName: '2026 Topps Neon Marvel', displayId: 206, subset: '1-UP', cardNum: '#1UP-9', parallel: '1-UP', serial: 'Unnumbered', printRun: null },
+    // Cross-display Hope D6 bonus Neon inserts (catalog-matcher routes to D203 / D205)
+    { id: 'd2-r5c1', setName: '2026 Topps Neon Marvel', displayId: 203, subset: 'Pet Avengers Assemble', cardNum: '#PAA-1', parallel: 'Pet Avengers Assemble', serial: 'Unnumbered', printRun: null },
+    { id: 'd2-r5c2', setName: '2026 Topps Neon Marvel', displayId: 205, subset: 'Marvel Snap', cardNum: '#MS-19', parallel: 'Marvel Snap', serial: 'Unnumbered', printRun: null }
+  ];
+
+  for (const tc of unnumberedCases) {
+    const res = checkLayer3And4Canonical(tc, index);
+    assert.equal(res.tier, 'C', `${tc.id} expected Tier C, got ${res.tier} (${res.reason})`);
+    assert.equal(res.duplicateStatus, 'tier-c-unnumbered-owned');
+    assert.equal(res.defaultAction, 'skip-duplicate');
+    assert.equal(res.needsReview, true);
+    assert.equal(res.matchedCard?.id, tc.id);
+  }
+
+  // Distinct colored parallel of Artist Autograph (#AA-ADI) must NOT match base unnumbered d3-r1c7
+  const distinctAuto = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 125,
+    subset: 'Authentic Marvel Comic Book Artist Autographs',
+    cardNum: '#AA-ADI',
+    parallel: 'Authentic Marvel Comic Book Artist Autographs — Purple Refractor',
+    serial: '12/75',
+    printRun: 75
+  }, index);
+  assert.equal(distinctAuto.tier, 'none');
+
+  // Exhaustive zero false-positive collision audit across ALL same-printRun official parallels in checklist-ref.json
+  const displaysById = new Map(catalog.displays.map(d => [d.id, d]));
+  const collisions = [];
+
+  for (const [setName, parallels] of Object.entries(catalog.checklistRef.baseParallels || {})) {
+    const displayId = setName.includes('Neon') ? 5 : (setName.includes('Sapphire') ? 7 : 3);
+    const byRun = new Map();
+    for (const p of parallels) {
+      const key = p.printRun === null ? 'unnumbered' : String(p.printRun);
+      if (!byRun.has(key)) byRun.set(key, []);
+      byRun.get(key).push(p);
+    }
+    for (const [runKey, group] of byRun.entries()) {
+      for (let i = 0; i < group.length; i++) {
+        for (let j = i + 1; j < group.length; j++) {
+          const pA = group[i];
+          const pB = group[j];
+          const serial = pA.printRun === null ? 'Unnumbered' : `1/${pA.printRun}`;
+          const ownedCard = {
+            id: `audit-${displayId}-${runKey}-${i}`,
+            display: displayId,
+            set: setName,
+            cardNum: '#999',
+            character: 'Audit Hero',
+            subset: 'Base Parallel',
+            parallel: pA.name,
+            serial,
+            printRun: pA.printRun,
+            missing: false
+          };
+          const idx = buildVaultDedupeIndex({ cards: [ownedCard] });
+          const res = checkLayer3And4Canonical({
+            setName,
+            displayId,
+            subset: 'Base Parallel',
+            cardNum: '#999',
+            character: 'Audit Hero',
+            parallel: pB.name,
+            serial,
+            printRun: pB.printRun
+          }, idx);
+          if (res.tier === 'A' || res.tier === 'C') {
+            collisions.push({ setName, displayId, runKey, a: pA.name, b: pB.name, tier: res.tier });
+          }
+        }
+      }
+    }
+  }
+
+  for (const [dispIdStr, parallels] of Object.entries(catalog.checklistRef.insertParallels || {})) {
+    const displayId = Number(dispIdStr);
+    const disp = displaysById.get(displayId);
+    const setName = disp?.isNeonInsert
+      ? '2026 Topps Neon Marvel'
+      : (disp?.isSapphireInsert ? '2026 Topps Chrome Marvel Sapphire' : '2026 Topps Chrome Marvel');
+    const subset = disp?.title || 'Insert';
+    const byRun = new Map();
+    for (const p of parallels) {
+      const key = p.printRun === null ? 'unnumbered' : String(p.printRun);
+      if (!byRun.has(key)) byRun.set(key, []);
+      byRun.get(key).push(p);
+    }
+    for (const [runKey, group] of byRun.entries()) {
+      for (let i = 0; i < group.length; i++) {
+        for (let j = i + 1; j < group.length; j++) {
+          const pA = group[i];
+          const pB = group[j];
+          const serial = pA.printRun === null ? 'Unnumbered' : `1/${pA.printRun}`;
+          const ownedCard = {
+            id: `audit-${displayId}-${runKey}-${i}`,
+            display: displayId,
+            set: setName,
+            cardNum: '#AUD-1',
+            character: 'Audit Hero',
+            subset,
+            parallel: pA.name,
+            serial,
+            printRun: pA.printRun,
+            missing: false
+          };
+          const idx = buildVaultDedupeIndex({ cards: [ownedCard] });
+          const res = checkLayer3And4Canonical({
+            setName,
+            displayId,
+            subset,
+            cardNum: '#AUD-1',
+            character: 'Audit Hero',
+            parallel: pB.name,
+            serial,
+            printRun: pB.printRun
+          }, idx);
+          if (res.tier === 'A' || res.tier === 'C') {
+            collisions.push({ setName, displayId, runKey, a: pA.name, b: pB.name, tier: res.tier });
+          }
+        }
+      }
+    }
+  }
+
+  assert.deepEqual(collisions, [], `Expected 0 false-positive parallel collisions, found: ${JSON.stringify(collisions)}`);
+});
