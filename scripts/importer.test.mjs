@@ -47,6 +47,7 @@ import {
   applyPureJsEnhancement,
   resolveWarpMode
 } from '../js/importer/vision-crop.js';
+import { commitImportBatch } from '../js/importer/github-batch.js';
 
 const TEST_PAT = 'ghp_secretTestOwnerToken1234567890';
 const TEST_GEMINI_KEY = 'AIzaSyFakeSecretGeminiKeyValue987654321';
@@ -2346,4 +2347,494 @@ test('resolveWarpMode keeps null cardBox uncropped on 3:4/4:3 photos and honors 
   assert.equal(slabFullOverride.skipWarp, true);
   assert.equal(slabFullOverride.dstW, 778);
   assert.equal(slabFullOverride.dstH, 1400);
+});
+
+// ============================================================================
+// Task 6: Atomic GitHub Tree Batch Committer (js/importer/github-batch.js)
+// ============================================================================
+
+function makeApprovedRecord(i, overrides = {}) {
+  const isNeon = i % 2 === 1;
+  const folder = isNeon ? 'display-5-neon-hits' : 'display-3-chrome-hits';
+  const setName = isNeon ? '2026 Topps Neon Marvel' : '2026 Topps Chrome Marvel';
+  const id = `custom-batch-${i}`;
+  const baseFilename = `custom_${i}`;
+  const fullExt = overrides.fullExt || 'webp';
+  return {
+    action: 'add-custom',
+    folder,
+    baseFilename,
+    fullExt,
+    fullBase64: `FULL_B64_${i}`,
+    thumbBase64: `THUMB_B64_${i}`,
+    sourceSha256: String(i).padStart(64, 'a'),
+    cropDHash: i.toString(16).padStart(16, '0'),
+    setName,
+    cardObj: {
+      id,
+      display: isNeon ? 5 : 3,
+      owner: 'Kandy',
+      set: setName,
+      cardNum: `#${i + 1}`,
+      character: `Hero ${i}`,
+      subset: isNeon ? 'Neon Parallel' : 'Base Parallel',
+      parallel: 'Gold Refractor',
+      serial: '01/50',
+      printRun: 50,
+      missing: false,
+      isCustom: true,
+      folder,
+      baseFilename,
+      recommendedPath: `assets/cards/${folder}/${baseFilename}.${fullExt}`
+    },
+    ...overrides
+  };
+}
+
+function createFakeGitHubTreeServer(initialState = {}) {
+  const state = {
+    headSha: initialState.headSha || 'commit-sha-0',
+    commits: new Map([
+      [
+        initialState.headSha || 'commit-sha-0',
+        {
+          sha: initialState.headSha || 'commit-sha-0',
+          treeSha: 'tree-sha-0',
+          parents: [],
+          message: 'initial',
+          files: {
+            'js/custom-cards.json': JSON.stringify(initialState.customStore || { cards: [], deletedIds: [] }),
+            'js/collection-status.json': JSON.stringify(initialState.statusOverrides || {}),
+            ...(initialState.manifest === null
+              ? {}
+              : {
+                  'js/import-manifest.json': JSON.stringify(
+                    initialState.manifest || { version: 1, updatedAt: 0, sourceHashes: {}, cropDHashes: {} }
+                  )
+                })
+          }
+        }
+      ]
+    ]),
+    blobs: new Map(),
+    trees: new Map(),
+    blobUploadCalls: [],
+    treeCalls: [],
+    commitCalls: [],
+    patchCalls: [],
+    overlayFetchCalls: [],
+    inFlightBlobs: 0,
+    maxInFlightBlobs: 0,
+    blobCounter: 0,
+    treeCounter: 0,
+    commitCounter: 0,
+    beforePatchRef: initialState.beforePatchRef || null,
+    onBlobUpload: initialState.onBlobUpload || null
+  };
+
+  const fetchImpl = async (input, init = {}) => {
+    const urlStr = typeof input === 'string' ? input : input.url;
+    const url = new URL(urlStr);
+    const method = (init.method || 'GET').toUpperCase();
+    const body = init.body ? JSON.parse(init.body) : null;
+
+    if (method === 'POST' && url.pathname.endsWith('/git/blobs')) {
+      state.inFlightBlobs++;
+      if (state.inFlightBlobs > state.maxInFlightBlobs) {
+        state.maxInFlightBlobs = state.inFlightBlobs;
+      }
+      try {
+        await new Promise(r => setTimeout(r, 8));
+        state.blobUploadCalls.push(body);
+        if (state.onBlobUpload) {
+          const overrideRes = await state.onBlobUpload(body, state.blobUploadCalls.length);
+          if (overrideRes) return overrideRes;
+        }
+        const sha = `blob-sha-${++state.blobCounter}`;
+        state.blobs.set(sha, body);
+        return makeJsonResponse({ sha, url: `https://api.github.com/blobs/${sha}` }, 201);
+      } finally {
+        state.inFlightBlobs--;
+      }
+    }
+
+    if (method === 'GET' && /\/git\/ref\/heads\//.test(url.pathname)) {
+      return makeJsonResponse({ ref: 'refs/heads/main', object: { sha: state.headSha, type: 'commit' } });
+    }
+
+    if (method === 'GET' && /\/git\/commits\/[^/]+$/.test(url.pathname)) {
+      const sha = decodeURIComponent(url.pathname.split('/').pop());
+      const c = state.commits.get(sha);
+      if (!c) return makeJsonResponse({ message: 'Not Found' }, 404);
+      return makeJsonResponse({ sha: c.sha, tree: { sha: c.treeSha }, parents: c.parents.map(p => ({ sha: p })) });
+    }
+
+    if (method === 'GET' && /\/contents\/(.+)$/.test(url.pathname)) {
+      const relPath = decodeURIComponent(url.pathname.match(/\/contents\/(.+)$/)[1]);
+      const ref = url.searchParams.get('ref') || state.headSha;
+      state.overlayFetchCalls.push({ relPath, ref });
+      const commitObj = state.commits.get(ref) || state.commits.get(state.headSha);
+      if (!commitObj || !Object.prototype.hasOwnProperty.call(commitObj.files, relPath)) {
+        return makeJsonResponse({ message: 'Not Found' }, 404);
+      }
+      const raw = commitObj.files[relPath];
+      const accept = new Headers(init.headers || {}).get('Accept') || '';
+      if (accept.includes('raw')) {
+        return new Response(raw, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return makeJsonResponse({
+        type: 'file',
+        encoding: 'base64',
+        content: Buffer.from(raw, 'utf8').toString('base64')
+      });
+    }
+
+    if (method === 'POST' && url.pathname.endsWith('/git/trees')) {
+      const sha = `tree-sha-${++state.treeCounter}`;
+      state.treeCalls.push(body);
+      state.trees.set(sha, body);
+      return makeJsonResponse({ sha, tree: body.tree }, 201);
+    }
+
+    if (method === 'POST' && url.pathname.endsWith('/git/commits')) {
+      const sha = `commit-sha-${++state.commitCounter}`;
+      const parentSha = body.parents[0];
+      const parentCommit = state.commits.get(parentSha);
+      const treeDef = state.trees.get(body.tree);
+      const files = { ...(parentCommit ? parentCommit.files : {}) };
+      for (const entry of treeDef.tree) {
+        const blob = state.blobs.get(entry.sha);
+        if (blob && blob.encoding === 'base64') {
+          files[entry.path] = Buffer.from(blob.content, 'base64').toString('utf8');
+        }
+      }
+      const commitRec = { sha, treeSha: body.tree, parents: body.parents, message: body.message, files };
+      state.commits.set(sha, commitRec);
+      state.commitCalls.push(body);
+      return makeJsonResponse({ sha, tree: { sha: body.tree }, message: body.message }, 201);
+    }
+
+    if (method === 'PATCH' && /\/git\/refs\/heads\//.test(url.pathname)) {
+      state.patchCalls.push(body);
+      if (state.beforePatchRef) {
+        const overrideRes = await state.beforePatchRef(body, state.patchCalls.length, state);
+        if (overrideRes) return overrideRes;
+      }
+      state.headSha = body.sha;
+      return makeJsonResponse({ ref: 'refs/heads/main', object: { sha: body.sha, type: 'commit' } });
+    }
+
+    throw new Error(`Unexpected GitHub mock call: ${method} ${urlStr}`);
+  };
+
+  return { fetchImpl, state };
+}
+
+test('commitImportBatch validates ghConfig and short-circuits empty approvedRecords', async () => {
+  const server = createFakeGitHubTreeServer();
+  await assert.rejects(() => commitImportBatch({ ghConfig: null, approvedRecords: [], fetchImpl: server.fetchImpl }));
+  await assert.rejects(() => commitImportBatch({ ghConfig: { owner: 'a', repo: 'b', token: '' }, approvedRecords: [], fetchImpl: server.fetchImpl }));
+
+  const empty = await commitImportBatch({
+    ghConfig: { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_test' },
+    approvedRecords: [],
+    fetchImpl: server.fetchImpl
+  });
+  assert.deepEqual(empty.commits, []);
+  assert.deepEqual(empty.uploadedImagePaths, []);
+  assert.equal(server.state.blobUploadCalls.length, 0);
+  assert.equal(server.state.patchCalls.length, 0);
+});
+
+test('commitImportBatch chunks 45 cards into 2 commits (40+5), caps blob concurrency <=4, and merges overlays with photoExt webp', async () => {
+  const server = createFakeGitHubTreeServer({
+    customStore: {
+      cards: [{ id: 'custom-existing', display: 3, set: '2026 Topps Chrome Marvel', cardNum: '#99', character: 'Cyclops', missing: false, isCustom: true, folder: 'display-3-chrome-hits', baseFilename: 'custom_existing', recommendedPath: 'assets/cards/display-3-chrome-hits/custom_existing.webp' }],
+      deletedIds: ['custom-deleted']
+    },
+    statusOverrides: {
+      'd1-r1c1': { missing: true, updatedAt: 100 }
+    },
+    manifest: {
+      version: 1,
+      updatedAt: 100,
+      sourceHashes: {
+        ['f'.repeat(64)]: { cardId: 'custom-deleted', importedAt: 50 },
+        ['e'.repeat(64)]: { cardId: 'custom-existing', importedAt: 60 }
+      },
+      cropDHashes: {
+        'custom-deleted': '1111111111111111',
+        'custom-existing': '2222222222222222'
+      }
+    }
+  });
+
+  const records = Array.from({ length: 45 }, (_, i) => makeApprovedRecord(i));
+  // Make record 44 a fill-slot action on d1-r1c1
+  records[44] = {
+    action: 'fill-slot',
+    targetCardId: 'd1-r1c1',
+    folder: 'display-1-moon-girl',
+    baseFilename: 'mg_red',
+    fullExt: 'webp',
+    fullBase64: 'FILL_FULL_B64',
+    thumbBase64: 'FILL_THUMB_B64',
+    sourceSha256: 'c'.repeat(64),
+    cropDHash: 'abcdef0123456789',
+    serial: '03/5',
+    setName: '2026 Topps Chrome Marvel'
+  };
+
+  const progressEvents = [];
+  const result = await commitImportBatch({
+    ghConfig: { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_test' },
+    approvedRecords: records,
+    fetchImpl: server.fetchImpl,
+    chunkSize: 40,
+    blobConcurrency: 4,
+    retryBaseMs: 0,
+    onProgress: (ev) => progressEvents.push(ev)
+  });
+
+  assert.equal(result.commits.length, 2);
+  assert.equal(result.commits[0].cardCount, 40);
+  assert.equal(result.commits[1].cardCount, 5);
+  assert.match(result.commits[0].message, /feat\(import\): batch import 40 cards/i);
+  assert.match(result.commits[0].message, /Chrome: 20/);
+  assert.match(result.commits[0].message, /Neon: 20/);
+  assert.match(result.commits[1].message, /feat\(import\): batch import 5 cards/i);
+  assert.ok(server.state.maxInFlightBlobs <= 4, `Expected concurrency <= 4, got ${server.state.maxInFlightBlobs}`);
+  assert.ok(server.state.maxInFlightBlobs >= 2, `Expected concurrent blob uploads >= 2, got ${server.state.maxInFlightBlobs}`);
+  assert.equal(result.uploadedImagePaths.length, 90);
+  assert.equal(server.state.commitCalls[1].parents[0], result.commits[0].sha);
+  assert.equal(server.state.treeCalls[1].base_tree, server.state.commits.get(result.commits[0].sha).treeSha);
+
+  // 90 image blobs + 6 JSON blobs (3 per chunk)
+  assert.equal(server.state.blobUploadCalls.length, 96);
+
+  // Verify fill-slot wrote photoExt: 'webp' and serial
+  assert.equal(result.updatedStatusOverrides['d1-r1c1'].missing, false);
+  assert.equal(result.updatedStatusOverrides['d1-r1c1'].serial, '03/5');
+  assert.equal(result.updatedStatusOverrides['d1-r1c1'].photoExt, 'webp');
+
+  // Verify pruneImportManifest dropped deleted custom card while keeping existing + newly added
+  assert.equal(result.updatedManifest.sourceHashes['f'.repeat(64)], undefined);
+  assert.equal(result.updatedManifest.cropDHashes['custom-deleted'], undefined);
+  assert.equal(result.updatedManifest.sourceHashes['e'.repeat(64)].cardId, 'custom-existing');
+  assert.equal(result.updatedManifest.sourceHashes['c'.repeat(64)].cardId, 'd1-r1c1');
+  assert.equal(result.updatedManifest.cropDHashes['d1-r1c1'], 'abcdef0123456789');
+  assert.equal(result.updatedCustomStore.cards.length, 45); // 1 existing + 44 add-custom
+  assert.ok(progressEvents.some(e => e.phase === 'chunk-committed'));
+  assert.ok(progressEvents.some(e => e.phase === 'done'));
+});
+
+test('commitImportBatch retries 403/429/5xx with backoff on blob upload and fails fast on 401', async () => {
+  const attempts = { count: 0 };
+  const server = createFakeGitHubTreeServer({
+    onBlobUpload: () => {
+      attempts.count++;
+      if (attempts.count === 1) return makeJsonResponse({ message: 'rate limit' }, 429);
+      if (attempts.count === 2) return makeJsonResponse({ message: 'secondary rate limit' }, 403);
+      if (attempts.count === 3) return new Response('gateway error', { status: 502 });
+      return null;
+    }
+  });
+
+  const result = await commitImportBatch({
+    ghConfig: { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_test' },
+    approvedRecords: [makeApprovedRecord(1)],
+    fetchImpl: server.fetchImpl,
+    retryBaseMs: 0
+  });
+  assert.equal(result.commits.length, 1);
+  // 3 failed attempts + 2 image blobs + 3 json blobs = 8
+  assert.equal(server.state.blobUploadCalls.length, 8);
+
+  const authFailServer = createFakeGitHubTreeServer({
+    onBlobUpload: () => makeJsonResponse({ message: 'Bad credentials' }, 401)
+  });
+  await assert.rejects(
+    () => commitImportBatch({
+      ghConfig: { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_bad' },
+      approvedRecords: [makeApprovedRecord(2)],
+      fetchImpl: authFailServer.fetchImpl,
+      retryBaseMs: 0
+    }),
+    /401|Bad credentials/
+  );
+  assert.equal(authFailServer.state.blobUploadCalls.length, 1);
+});
+
+test('commitImportBatch rebases on HTTP 422 without re-uploading image blobs and merges concurrent remote edits', async () => {
+  const server = createFakeGitHubTreeServer({
+    customStore: { cards: [], deletedIds: [] },
+    statusOverrides: {},
+    manifest: {
+      version: 1,
+      updatedAt: 100,
+      sourceHashes: { ['d'.repeat(64)]: { cardId: 'custom-stale', importedAt: 50 } },
+      cropDHashes: { 'custom-stale': '0000000000000001' }
+    },
+    beforePatchRef: (_body, callNum, st) => {
+      if (callNum === 1) {
+        // Simulate another device pushing a commit mid-upload
+        st.headSha = 'commit-sha-remote';
+        st.commits.set('commit-sha-remote', {
+          sha: 'commit-sha-remote',
+          treeSha: 'tree-sha-remote',
+          parents: ['commit-sha-0'],
+          message: 'remote edit from phone',
+          files: {
+            'js/custom-cards.json': JSON.stringify({
+              cards: [{ id: 'custom-phone-card', display: 3, cardNum: '#77', character: 'Gambit', missing: false, isCustom: true, folder: 'display-3-chrome-hits', baseFilename: 'custom_phone', recommendedPath: 'assets/cards/display-3-chrome-hits/custom_phone.webp' }],
+              deletedIds: ['custom-stale']
+            }),
+            'js/collection-status.json': JSON.stringify({
+              'd2-r1c1': { missing: false, serial: '10/25', updatedAt: 500 }
+            }),
+            'js/import-manifest.json': JSON.stringify({
+              version: 1,
+              updatedAt: 500,
+              sourceHashes: {
+                ['d'.repeat(64)]: { cardId: 'custom-stale', importedAt: 50 },
+                ['b'.repeat(64)]: { cardId: 'custom-phone-card', importedAt: 500 }
+              },
+              cropDHashes: {
+                'custom-stale': '0000000000000001',
+                'custom-phone-card': '9999999999999999'
+              }
+            })
+          }
+        });
+        return makeJsonResponse({ message: 'Update is not a fast forward' }, 422);
+      }
+      return null;
+    }
+  });
+
+  const records = [
+    makeApprovedRecord(10),
+    {
+      action: 'fill-slot',
+      targetCardId: 'd1-r1c2',
+      folder: 'display-1-moon-girl',
+      baseFilename: 'mg_gold',
+      fullExt: 'webp',
+      fullBase64: 'FILL_GOLD_FULL',
+      thumbBase64: 'FILL_GOLD_THUMB',
+      sourceSha256: '1'.repeat(64),
+      cropDHash: '1234567890abcdef',
+      serial: '12/50',
+      setName: '2026 Topps Chrome Marvel'
+    }
+  ];
+
+  const result = await commitImportBatch({
+    ghConfig: { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_test' },
+    approvedRecords: records,
+    fetchImpl: server.fetchImpl,
+    retryBaseMs: 0
+  });
+
+  assert.equal(result.commits.length, 1);
+  assert.equal(server.state.patchCalls.length, 2);
+  // Image blobs uploaded ONCE (4 image blobs), JSON overlays re-uploaded on rebase (3 * 2 = 6) -> total 10
+  assert.equal(server.state.blobUploadCalls.length, 10);
+  const imageBlobCalls = server.state.blobUploadCalls.filter(b =>
+    ['FULL_B64_10', 'THUMB_B64_10', 'FILL_GOLD_FULL', 'FILL_GOLD_THUMB'].includes(b.content)
+  );
+  assert.equal(imageBlobCalls.length, 4, 'Must reuse cached image blob SHAs without re-uploading on 422 rebase');
+
+  // Verify second tree used the remote head's base_tree and parent
+  assert.equal(server.state.treeCalls[1].base_tree, 'tree-sha-remote');
+  assert.equal(server.state.commitCalls[1].parents[0], 'commit-sha-remote');
+
+  // Verify both remote edits AND batch edits are preserved, and deleted custom-stale is pruned
+  const ids = result.updatedCustomStore.cards.map(c => c.id);
+  assert.ok(ids.includes('custom-phone-card'));
+  assert.ok(ids.includes('custom-batch-10'));
+  assert.equal(result.updatedStatusOverrides['d2-r1c1'].serial, '10/25');
+  assert.equal(result.updatedStatusOverrides['d1-r1c2'].photoExt, 'webp');
+  assert.equal(result.updatedManifest.sourceHashes['d'.repeat(64)], undefined);
+  assert.equal(result.updatedManifest.sourceHashes['b'.repeat(64)].cardId, 'custom-phone-card');
+  assert.equal(result.updatedManifest.sourceHashes['1'.repeat(64)].cardId, 'd1-r1c2');
+});
+
+test('commitImportBatch tolerates 404 import-manifest.json and handles jpg fullExt + custom replace-photo', async () => {
+  const server = createFakeGitHubTreeServer({
+    manifest: null,
+    customStore: {
+      cards: [{
+        id: 'custom-old',
+        display: 3,
+        set: '2026 Topps Chrome Marvel',
+        cardNum: '#15',
+        character: 'Storm',
+        missing: false,
+        isCustom: true,
+        folder: 'display-3-chrome-hits',
+        baseFilename: 'custom_storm',
+        recommendedPath: 'assets/cards/display-3-chrome-hits/custom_storm.jpg'
+      }],
+      deletedIds: []
+    },
+    statusOverrides: {
+      'd3-r1c1': { missing: false, serial: '04/10', photoExt: 'webp', updatedAt: 100 }
+    }
+  });
+
+  const result = await commitImportBatch({
+    ghConfig: { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_test' },
+    approvedRecords: [
+      {
+        action: 'fill-slot',
+        targetCardId: 'd1-r2c1',
+        folder: 'display-1-moon-girl',
+        baseFilename: 'mg_blue',
+        fullExt: 'jpg',
+        fullBase64: 'MG_JPG',
+        thumbBase64: 'MG_THUMB',
+        sourceSha256: '2'.repeat(64),
+        cropDHash: '2222333344445555',
+        serial: '05/150',
+        setName: '2026 Topps Chrome Marvel'
+      },
+      {
+        action: 'replace-photo',
+        targetCardId: 'd3-r1c1',
+        folder: 'display-3-chrome-hits',
+        baseFilename: 'd3_r1c1_card',
+        fullExt: 'jpg',
+        fullBase64: 'R_JPG',
+        thumbBase64: 'R_THUMB',
+        sourceSha256: '3'.repeat(64),
+        cropDHash: '3333444455556666',
+        setName: '2026 Topps Chrome Marvel'
+      },
+      {
+        action: 'replace-photo',
+        targetCardId: 'custom-old',
+        folder: 'display-3-chrome-hits',
+        baseFilename: 'custom_storm',
+        fullExt: 'webp',
+        fullBase64: 'STORM_WEBP',
+        thumbBase64: 'STORM_THUMB',
+        sourceSha256: '4'.repeat(64),
+        cropDHash: '4444555566667777',
+        setName: '2026 Topps Chrome Marvel'
+      }
+    ],
+    fetchImpl: server.fetchImpl,
+    retryBaseMs: 0
+  });
+
+  assert.equal(result.commits.length, 1);
+  assert.equal('photoExt' in result.updatedStatusOverrides['d1-r2c1'], false);
+  assert.equal('photoExt' in result.updatedStatusOverrides['d3-r1c1'], false);
+  assert.equal(
+    result.updatedCustomStore.cards.find(c => c.id === 'custom-old').recommendedPath,
+    'assets/cards/display-3-chrome-hits/custom_storm.webp'
+  );
+  assert.equal(result.updatedManifest.version, 1);
+  assert.equal(result.updatedManifest.sourceHashes['4'.repeat(64)].cardId, 'custom-old');
 });

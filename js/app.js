@@ -252,7 +252,7 @@
         // Evict legacy V1.18 raw Blobs whose card is already live on remote GitHub/Cloudflare
         if (!isStructured && state.remoteCustomLoaded && remoteCustomIds.has(cardId)) {
           const card = cardsById.get(cardId);
-          const recentTs = card ? state.recentUploads[card.recommendedPath] : 0;
+          const recentTs = card ? state.recentUploads[getCardFullImagePath(card)] : 0;
           if (!recentTs || (now - recentTs) > SYNCED_IDB_TTL_MS) {
             staleIds.push(cardId);
             return;
@@ -328,6 +328,24 @@
       clearTimeout(timer);
       timer = setTimeout(() => fn(...args), delayMs);
     };
+  }
+
+  function getCardFullImagePath(card) {
+    if (!card) return '';
+    const ov = getCardOverride(card);
+    const extOverride = ov && typeof ov.photoExt === 'string' ? ov.photoExt.toLowerCase() : '';
+    if (extOverride === 'webp' || extOverride === 'jpg') {
+      if (card.folder && card.baseFilename) {
+        return `assets/cards/${card.folder}/${card.baseFilename}.${extOverride}`;
+      }
+      if (typeof card.recommendedPath === 'string' && /\.(webp|jpg|jpeg|png)$/i.test(card.recommendedPath)) {
+        return card.recommendedPath.replace(/\.(webp|jpg|jpeg|png)$/i, `.${extOverride}`);
+      }
+    }
+    if (typeof card.recommendedPath === 'string' && /\.(webp|jpg|png)$/i.test(card.recommendedPath)) {
+      return card.recommendedPath;
+    }
+    return `assets/cards/${card.folder}/${card.baseFilename}.jpg`;
   }
 
   function getThumbRepoPath(card) {
@@ -543,6 +561,8 @@
     if (ovMissing !== baseMissing) return false;
     if (ovMissing) return true; // Both missing -> redundant
     if (isOverrideManualValue(ov)) return false;
+    const baseExt = /\.webp$/i.test(base.recommendedPath || '') ? 'webp' : 'jpg';
+    if (ov.photoExt && String(ov.photoExt).toLowerCase() !== baseExt) return false;
     const ovSerial = (ov.serial || '').trim();
     if (ovSerial && ovSerial !== base.serial) return false;
     return true;
@@ -582,7 +602,9 @@
         const remLow = remManual ? (rem.valLow || 0) : 0;
         const locHigh = locManual ? (loc.valHigh || 0) : 0;
         const remHigh = remManual ? (rem.valHigh || 0) : 0;
-        if (locMissing !== remMissing || (!locMissing && (locSerial !== remSerial || locManual !== remManual || locLow !== remLow || locHigh !== remHigh))) {
+        const locExt = (loc && loc.photoExt) || '';
+        const remExt = (rem && rem.photoExt) || '';
+        if (locMissing !== remMissing || (!locMissing && (locSerial !== remSerial || locExt !== remExt || locManual !== remManual || locLow !== remLow || locHigh !== remHigh))) {
           driftItems.push(card ? `${card.character} (${card.parallel})` : id);
         }
       });
@@ -1533,11 +1555,18 @@
 
   function clearFailedImageCacheForCard(card) {
     if (!card) return;
-    const jpgBase = `assets/cards/${card.folder}/${card.baseFilename}.jpg`;
-    const thumbBase = getThumbRepoPath(card);
+    const targets = new Set([
+      `assets/cards/${card.folder}/${card.baseFilename}.jpg`,
+      `assets/cards/${card.folder}/${card.baseFilename}.webp`,
+      getCardFullImagePath(card),
+      getThumbRepoPath(card)
+    ].filter(Boolean));
     for (const url of [...failedCardImageUrls]) {
-      if (url === jpgBase || url.startsWith(`${jpgBase}?`) || url === thumbBase || url.startsWith(`${thumbBase}?`)) {
-        failedCardImageUrls.delete(url);
+      for (const base of targets) {
+        if (url === base || url.startsWith(`${base}?`)) {
+          failedCardImageUrls.delete(url);
+          break;
+        }
       }
     }
   }
@@ -1559,18 +1588,18 @@
       if (tileEl) tileEl.classList.add('has-real-photo');
       return;
     }
-    const base = `assets/cards/${card.folder}/${card.baseFilename}`;
-    const jpgTs = state.recentUploads[card.recommendedPath];
-    const jpgUrl = `${base}.jpg${jpgTs ? `?v=${jpgTs}` : ''}`;
+    const fullRepoPath = getCardFullImagePath(card);
+    const fullTs = state.recentUploads[fullRepoPath];
+    const fullUrl = `${fullRepoPath}${fullTs ? `?v=${fullTs}` : ''}`;
     const thumbRepoPath = getThumbRepoPath(card);
-    const thumbTs = state.recentUploads[thumbRepoPath] || jpgTs;
+    const thumbTs = state.recentUploads[thumbRepoPath] || fullTs;
     const thumbUrl = useThumb ? `${thumbRepoPath}${thumbTs ? `?v=${thumbTs}` : ''}` : null;
     const fallbackUrl = isCardMissing(card)
       ? 'assets/cards/missing-card-icon.svg'
       : generateCustomCardSvgUri(card);
 
-    const tryJpg = () => {
-      if (failedCardImageUrls.has(jpgUrl)) {
+    const tryFull = () => {
+      if (failedCardImageUrls.has(fullUrl)) {
         imgEl.onload = null;
         imgEl.onerror = null;
         imgEl.src = fallbackUrl;
@@ -1584,7 +1613,7 @@
         schedulePhotoCounterUpdate();
       };
       imgEl.onerror = () => {
-        failedCardImageUrls.add(jpgUrl);
+        failedCardImageUrls.add(fullUrl);
         imgEl.onload = () => {
           state.realPhotoLoaded[card.id] = false;
           if (tileEl) tileEl.classList.remove('has-real-photo');
@@ -1593,7 +1622,7 @@
         imgEl.onerror = null;
         imgEl.src = fallbackUrl;
       };
-      imgEl.src = jpgUrl;
+      imgEl.src = fullUrl;
     };
 
     if (thumbUrl && !failedCardImageUrls.has(thumbUrl)) {
@@ -1604,12 +1633,12 @@
       };
       imgEl.onerror = () => {
         failedCardImageUrls.add(thumbUrl);
-        tryJpg();
+        tryFull();
       };
       imgEl.src = thumbUrl;
       return;
     }
-    tryJpg();
+    tryFull();
   }
 
   function updatePhotoCounter() {
@@ -3569,7 +3598,7 @@
     if (markOwnedCb) markOwnedCb.checked = false;
     syncModalStatusUI(card, missing, false);
 
-    document.getElementById('modal-filepath').textContent = card.recommendedPath;
+    document.getElementById('modal-filepath').textContent = getCardFullImagePath(card);
     const customActions = document.getElementById('custom-card-actions');
     if (customActions) customActions.hidden = !Boolean(card.isCustom);
     updateModalPermissionsUI();
@@ -3640,6 +3669,7 @@
         serial: finalSerial,
         valLow,
         valHigh,
+        ...(existingOv && existingOv.photoExt ? { photoExt: existingOv.photoExt } : {}),
         ...(valManual ? { valManual: true, valUpdatedAt: valUpdatedAt || Date.now() } : {}),
         ...(hadPhotoAlready ? {} : { needsPhoto: true }),
         updatedAt: Date.now()
@@ -4374,6 +4404,7 @@
     if (!card || !card.isCustom) return;
     if (!confirm(`Remove added card "${card.character} (${card.cardNum} · ${getCardSerial(card)})" from the vault?`)) return;
 
+    const fullImagePath = getCardFullImagePath(card);
     state.customStore.cards = (state.customStore.cards || []).filter(c => c.id !== card.id);
     if (!state.customStore.deletedIds) state.customStore.deletedIds = [];
     if (!state.customStore.deletedIds.includes(card.id)) state.customStore.deletedIds.push(card.id);
@@ -4394,9 +4425,9 @@
     if (hasGitHubEditPermissions()) {
       try {
         await saveCustomCardsToGitHub(`Remove custom card: ${card.character} (${card.cardNum})`);
-        if (card.recommendedPath) {
+        if (fullImagePath) {
           await deleteFromGitHubIfExists(
-            card.recommendedPath,
+            fullImagePath,
             `Remove deleted card photo: ${card.character} (${card.cardNum})`
           ).catch(() => {});
           await deleteFromGitHubIfExists(
@@ -4646,7 +4677,7 @@
         mid,
         high,
         state.realPhotoLoaded[c.id] ? 'Yes' : 'No',
-        c.recommendedPath || ''
+        getCardFullImagePath(c) || ''
       ];
       if (includeAudit) row.push(auditText);
       return row;
@@ -5248,12 +5279,13 @@
           const { cardId, blob, card } = pendingPhotos[i];
           st.textContent = `⏳ Uploading queued local photo ${i + 1} / ${pendingPhotos.length}: ${card.character}...`;
           const b64 = await readBlobAsBase64(blob);
+          const fullPath = getCardFullImagePath(card);
           await uploadToGitHub(
-            card.recommendedPath,
+            fullPath,
             b64,
             `Sync queued local card photo: ${card.character} (${card.cardNum} ${getCardSerial(card)})`
           );
-          markRecentUpload(card.recommendedPath);
+          markRecentUpload(fullPath);
           state.recentUploads = loadRecentUploads();
           await uploadCardThumbToGitHub(
             card,
@@ -5556,7 +5588,8 @@
 
     document.getElementById('modal-copy-btn').addEventListener('click', () => {
       if (!currentModalCard) return;
-      const fn = `${currentModalCard.baseFilename}.jpg`;
+      const fullPath = getCardFullImagePath(currentModalCard);
+      const fn = fullPath.split('/').pop() || `${currentModalCard.baseFilename}.jpg`;
       navigator.clipboard?.writeText(fn);
       showToast(`Copied filename: ${fn}`);
     });
@@ -5658,15 +5691,17 @@
       const btn = document.getElementById('modal-save-gh-btn');
       const statusEl = document.getElementById('modal-upload-status');
       const shouldAlsoMarkOwned = isCardMissing(targetCard) && document.getElementById('opt-mark-owned').checked;
+      const prevFullPath = getCardFullImagePath(targetCard);
+      const uploadPath = prevFullPath.replace(/\.webp$/i, '.jpg');
 
       btn.disabled = true;
       btn.textContent = '⏳ Uploading to GitHub...';
-      statusEl.textContent = `Committing ${targetCard.recommendedPath} to GitHub...`;
+      statusEl.textContent = `Committing ${uploadPath} to GitHub...`;
       statusEl.className = 'upload-status';
 
       try {
         await uploadToGitHub(
-          targetCard.recommendedPath,
+          uploadPath,
           staged.outBase64,
           `Update card photo: ${targetCard.character} (${targetCard.cardNum} ${getCardSerial(targetCard)})`
         );
@@ -5676,25 +5711,51 @@
           `Update card thumbnail: ${targetCard.character} (${targetCard.cardNum} ${getCardSerial(targetCard)})`
         );
 
+        let customCardDirty = false;
         if (targetCard.isCustom && targetCard.hasPhoto === false) {
           targetCard.hasPhoto = true;
-          saveLocalCustomStore(state.customStore);
-          await saveCustomCardsToGitHub(`Mark photo added: ${targetCard.character} (${targetCard.cardNum})`).catch(() => {});
+          customCardDirty = true;
         }
+        if (targetCard.isCustom && /\.webp$/i.test(targetCard.recommendedPath || '')) {
+          targetCard.recommendedPath = uploadPath;
+          targetCard.hasPhoto = true;
+          targetCard.updatedAt = Date.now();
+          customCardDirty = true;
+        }
+        if (customCardDirty) {
+          saveLocalCustomStore(state.customStore);
+          await saveCustomCardsToGitHub(`Update custom card photo metadata: ${targetCard.character} (${targetCard.cardNum})`).catch(() => {});
+        }
+
+        let statusDirty = false;
         if (state.statusOverrides[targetCard.id] && state.statusOverrides[targetCard.id].needsPhoto) {
           delete state.statusOverrides[targetCard.id].needsPhoto;
           saveLocalStatusOverrides(state.statusOverrides);
+        }
+        if (state.statusOverrides[targetCard.id] && state.statusOverrides[targetCard.id].photoExt) {
+          delete state.statusOverrides[targetCard.id].photoExt;
+          state.statusOverrides[targetCard.id].updatedAt = Date.now();
+          saveLocalStatusOverrides(state.statusOverrides);
+          statusDirty = true;
         }
 
         if (shouldAlsoMarkOwned) {
           pendingModalMissingState = false;
           applyPendingCardStatus(targetCard);
+          if (state.statusOverrides[targetCard.id] && state.statusOverrides[targetCard.id].photoExt) {
+            delete state.statusOverrides[targetCard.id].photoExt;
+            saveLocalStatusOverrides(state.statusOverrides);
+          }
           await saveStatusOverridesToGitHub(
             `Mark collected with new photo: ${targetCard.character} ${targetCard.parallel}`
           );
           if (cardModalSession === session) {
             syncModalStatusUI(targetCard, false, false);
           }
+        } else if (statusDirty) {
+          await saveStatusOverridesToGitHub(
+            `Update card photo extension (.jpg): ${targetCard.character} (${targetCard.cardNum})`
+          );
         }
 
         const keepUrl = setSessionPhoto(targetCard.id, staged.outBlob);
@@ -5703,11 +5764,12 @@
         // Update IndexedDB with the new photo (syncedAt auto-evicts after 10 min so old photos never resurrect!)
         await saveLocalPhotoBlob(targetCard.id, staged.outBlob, Date.now());
         await refreshPendingLocalPhotosCount();
-        markRecentUpload(targetCard.recommendedPath);
+        markRecentUpload(uploadPath);
         state.recentUploads = loadRecentUploads();
 
         if (cardModalSession === session) {
           document.getElementById('modal-img').src = keepUrl;
+          document.getElementById('modal-filepath').textContent = getCardFullImagePath(targetCard);
         }
         renderActiveTab();
         updatePhotoCounter();
@@ -5747,12 +5809,24 @@
       const staged = state.stagedCardPhoto;
       const session = cardModalSession;
       if (!targetCard || !staged) return;
-      const exactFilename = `${targetCard.baseFilename}.jpg`;
+      const prevFullPath = getCardFullImagePath(targetCard);
+      const exactFilename = (prevFullPath.split('/').pop() || `${targetCard.baseFilename}.jpg`).replace(/\.webp$/i, '.jpg');
       const statusEl = document.getElementById('modal-upload-status');
       const shouldAlsoMarkOwned = isCardMissing(targetCard) && document.getElementById('opt-mark-owned').checked;
       try {
         const res = await saveBlobLocally(staged.outBlob, exactFilename);
         if (res === 'cancelled') return;
+
+        if (state.statusOverrides[targetCard.id] && state.statusOverrides[targetCard.id].photoExt) {
+          delete state.statusOverrides[targetCard.id].photoExt;
+          state.statusOverrides[targetCard.id].updatedAt = Date.now();
+          saveLocalStatusOverrides(state.statusOverrides);
+        }
+        if (targetCard.isCustom && /\.webp$/i.test(targetCard.recommendedPath || '')) {
+          targetCard.recommendedPath = prevFullPath.replace(/\.webp$/i, '.jpg');
+          targetCard.updatedAt = Date.now();
+          saveLocalCustomStore(state.customStore);
+        }
 
         if (shouldAlsoMarkOwned) {
           pendingModalMissingState = false;
@@ -5770,6 +5844,7 @@
         updateDriftIndicatorUI();
         if (cardModalSession === session) {
           document.getElementById('modal-img').src = keepUrl;
+          document.getElementById('modal-filepath').textContent = getCardFullImagePath(targetCard);
           statusEl.textContent = `💾 Saved locally as ${exactFilename}! (Put in assets/cards/${targetCard.folder}/)`;
           statusEl.className = 'upload-status ok';
         }
@@ -5783,6 +5858,33 @@
         }
       }
     });
+
+    const importBtn = document.getElementById('open-import-studio-btn');
+    if (importBtn) {
+      importBtn.addEventListener('click', async () => {
+        if (!hasGitHubEditPermissions()) {
+          openGHModal('Connect GitHub Sync with write permissions to open Import Studio.');
+          return;
+        }
+        const prevText = importBtn.textContent;
+        importBtn.disabled = true;
+        importBtn.textContent = '⏳ Opening Studio...';
+        try {
+          const ver = encodeURIComponent(APP_VERSION.replace(/^V/i, ''));
+          const mod = await import('./js/importer/studio.js?v=' + ver);
+          if (mod && typeof mod.openImportStudio === 'function') {
+            await mod.openImportStudio();
+          } else {
+            throw new Error('Import Studio module did not export openImportStudio()');
+          }
+        } catch (err) {
+          showToast(`Could not load Import Studio: ${err.message}`);
+        } finally {
+          importBtn.disabled = false;
+          importBtn.textContent = prevText;
+        }
+      });
+    }
 
     // Initial render + batched remote sync (verifies token first, fetches overlays in parallel, hydrates IDB, then 1 single re-render)
     renderActiveTab();
@@ -5799,4 +5901,140 @@
       updatePhotoCounter();
     })();
   });
+
+  // Strict money-free bridge for lazy-loaded Batch Card Auto-Import Studio (js/importer/studio.js)
+  async function withRepoCommitLock(taskFn) {
+    const keys = ['js/custom-cards.json', 'js/collection-status.json', 'js/import-manifest.json'];
+    const gate = Promise.all(keys.map(k => (ghWriteQueues[k] || Promise.resolve()).catch(() => {})));
+    const run = gate.then(taskFn);
+    const tail = run.catch(() => {});
+    keys.forEach(k => { ghWriteQueues[k] = tail; });
+    return run;
+  }
+
+  window.VAULT_IMPORT_BRIDGE = {
+    async getCatalogSnapshot() {
+      const checklistRef = await ensureChecklistRefLoaded();
+      return {
+        checklistRef,
+        displays: DISPLAYS,
+        baseCards: BASE_CARDS,
+        cards: CARDS,
+        customStore: state.customStore,
+        statusOverrides: state.statusOverrides
+      };
+    },
+    async loadImportManifest() {
+      try {
+        const res = await fetch(`js/import-manifest.json?v=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) return { version: 1, updatedAt: 0, sourceHashes: {}, cropDHashes: {} };
+        const data = await res.json();
+        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+          return { version: 1, updatedAt: 0, sourceHashes: {}, cropDHashes: {} };
+        }
+        return {
+          version: 1,
+          updatedAt: Number.isFinite(data.updatedAt) ? data.updatedAt : 0,
+          sourceHashes: data.sourceHashes && typeof data.sourceHashes === 'object' ? data.sourceHashes : {},
+          cropDHashes: data.cropDHashes && typeof data.cropDHashes === 'object' ? data.cropDHashes : {}
+        };
+      } catch (_) {
+        return { version: 1, updatedAt: 0, sourceHashes: {}, cropDHashes: {} };
+      }
+    },
+    hasGitHubEditPermissions,
+    getGitHubConfig() {
+      return {
+        owner: state.gh.owner,
+        repo: state.gh.repo,
+        branch: state.gh.branch || 'main',
+        token: state.gh.token
+      };
+    },
+    withRepoCommitLock,
+    async applyCommittedBatch({ updatedCustomStore, updatedStatusOverrides, uploadedImagePaths = [], sessionBlobs = null } = {}) {
+      if (updatedCustomStore && typeof updatedCustomStore === 'object') {
+        const cards = Array.isArray(updatedCustomStore.cards) ? updatedCustomStore.cards.map(c => ({ ...c })) : [];
+        const deletedIds = Array.isArray(updatedCustomStore.deletedIds) ? [...updatedCustomStore.deletedIds] : [];
+        state.customStore = { cards, deletedIds };
+        state.remoteCustomStore = { cards: cards.map(c => ({ ...c })), deletedIds: [...deletedIds] };
+        state.remoteCustomLoaded = true;
+        saveLocalCustomStore(state.customStore);
+      }
+      if (updatedStatusOverrides && typeof updatedStatusOverrides === 'object') {
+        const cloned = {};
+        Object.keys(updatedStatusOverrides).forEach(id => {
+          if (updatedStatusOverrides[id] && typeof updatedStatusOverrides[id] === 'object') {
+            cloned[id] = { ...updatedStatusOverrides[id] };
+          }
+        });
+        state.statusOverrides = cloned;
+        state.remoteStatusOverrides = Object.fromEntries(Object.entries(cloned).map(([k, v]) => [k, { ...v }]));
+        state.remoteStatusLoaded = true;
+        saveLocalStatusOverrides(state.statusOverrides);
+      }
+
+      const owner = state.gh.owner;
+      const repo = state.gh.repo;
+      const branch = state.gh.branch || 'main';
+      if (owner && repo) {
+        ['js/custom-cards.json', 'js/collection-status.json', 'js/import-manifest.json'].forEach(p => {
+          delete ghKnownShas[getShaCacheKey(owner, repo, branch, p)];
+        });
+        (uploadedImagePaths || []).forEach(p => {
+          delete ghKnownShas[getShaCacheKey(owner, repo, branch, p)];
+        });
+      }
+
+      const uploadedSet = new Set(uploadedImagePaths || []);
+      uploadedSet.forEach(p => {
+        if (p) markRecentUpload(p);
+      });
+      state.recentUploads = loadRecentUploads();
+
+      syncCardsArray();
+
+      if (uploadedSet.size > 0) {
+        CARDS.forEach(c => {
+          if (uploadedSet.has(getCardFullImagePath(c)) || uploadedSet.has(getThumbRepoPath(c))) {
+            clearFailedImageCacheForCard(c);
+          }
+        });
+      }
+
+      if (sessionBlobs) {
+        const entries = sessionBlobs instanceof Map
+          ? [...sessionBlobs.entries()]
+          : Object.entries(sessionBlobs);
+        const syncedAt = Date.now();
+        for (const [cardId, blob] of entries) {
+          if (!cardId || !blob) continue;
+          setSessionPhoto(cardId, blob);
+          state.realPhotoLoaded[cardId] = true;
+          const card = CARDS_BY_ID.get(cardId);
+          if (card) clearFailedImageCacheForCard(card);
+          await saveLocalPhotoBlob(cardId, blob, syncedAt);
+        }
+        await refreshPendingLocalPhotosCount();
+      }
+
+      renderActiveTab();
+      updatePhotoCounter();
+      updateDriftIndicatorUI();
+      burstConfetti();
+    },
+    dispatchUnpricedRevaluation() {
+      return dispatchValuationWorkflow('unpriced');
+    },
+    openModalDialog,
+    closeModalDialog,
+    showToast,
+    burstConfetti,
+    getCardFullImagePath,
+    getThumbRepoPath,
+    getCardSerial,
+    isCardMissing,
+    attachSmartImage,
+    ensureChecklistRefLoaded
+  };
 })();

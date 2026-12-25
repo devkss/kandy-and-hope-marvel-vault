@@ -81,6 +81,8 @@ function loadAppContext(opts = {}) {
     Object,
     JSON,
     URL,
+    TextEncoder,
+    btoa,
     encodeURIComponent,
     parseInt,
     parseFloat,
@@ -91,7 +93,14 @@ function loadAppContext(opts = {}) {
     Error,
     Promise,
     HTMLElement: class HTMLElement {},
-    Image: class Image {},
+    Image: opts.ImageImpl || class Image {},
+    Blob: opts.BlobImpl || Blob,
+    FileReader: opts.FileReaderImpl || class FileReader {
+      readAsDataURL() {
+        this.result = 'data:image/jpeg;base64,MOCK_JPG_B64';
+        if (this.onloadend) this.onloadend();
+      }
+    },
     setTimeout: opts.setTimeoutImpl || setTimeout,
     clearTimeout,
     requestAnimationFrame: (fn) => fn(),
@@ -144,6 +153,14 @@ function loadAppContext(opts = {}) {
     state,
     getCardValMeta: typeof getCardValMeta === 'function' ? getCardValMeta : null,
     getCardValBounds,
+    getCardFullImagePath: typeof getCardFullImagePath === 'function' ? getCardFullImagePath : null,
+    clearFailedImageCacheForCard: typeof clearFailedImageCacheForCard === 'function' ? clearFailedImageCacheForCard : null,
+    attachSmartImage: typeof attachSmartImage === 'function' ? attachSmartImage : null,
+    failedCardImageUrls: typeof failedCardImageUrls !== 'undefined' ? failedCardImageUrls : null,
+    ghKnownShas: typeof ghKnownShas !== 'undefined' ? ghKnownShas : null,
+    getShaCacheKey: typeof getShaCacheKey === 'function' ? getShaCacheKey : null,
+    getCards: () => CARDS,
+    getBridge: () => window.VAULT_IMPORT_BRIDGE || null,
     buildCompSearchLinks: typeof buildCompSearchLinks === 'function' ? buildCompSearchLinks : null,
     loadRemoteValuations: typeof loadRemoteValuations === 'function' ? loadRemoteValuations : null,
     openCardModal,
@@ -562,4 +579,247 @@ test('dispatchValuationWorkflow supports high-value and single card_id modes and
   assert.match(ctx.getEl('val-info-rationale').textContent, /Updated live sold comp rationale/, 'Open #val-info-modal must refresh in-place when single-card audit completes');
   assert.match(ctx.getEl('val-info-prices').innerHTML, /£410/);
   assert.equal(ctx.getEl('val-info-reaudit-btn').disabled, false);
+});
+
+// ============================================================================
+// Task 6: Shared .webp Image Helper, Photo Swap Cleanup & VAULT_IMPORT_BRIDGE
+// ============================================================================
+
+test('getCardFullImagePath resolves legacy .jpg, custom .webp, and filled slot photoExt .webp without extra 404s', () => {
+  const ctx = loadAppContext();
+  assert.equal(typeof ctx.getCardFullImagePath, 'function', 'getCardFullImagePath must be defined in js/app.js');
+
+  const legacyJpgCard = {
+    id: 'c-base-priced',
+    folder: 'display-3-chrome-hits',
+    baseFilename: 'wolv_gold',
+    recommendedPath: 'assets/cards/display-3-chrome-hits/wolv_gold.jpg',
+    missing: false
+  };
+  const customWebpCard = {
+    id: 'custom-99',
+    isCustom: true,
+    folder: 'display-3-chrome-hits',
+    baseFilename: 'custom_99',
+    recommendedPath: 'assets/cards/display-3-chrome-hits/custom_99.webp',
+    missing: false
+  };
+  const filledSlotCard = {
+    id: 'c-missing',
+    folder: 'display-1-moon-girl',
+    baseFilename: 'mg_red',
+    recommendedPath: 'assets/cards/display-1-moon-girl/mg_red.jpg',
+    missing: true
+  };
+
+  assert.equal(ctx.getCardFullImagePath(legacyJpgCard), 'assets/cards/display-3-chrome-hits/wolv_gold.jpg');
+  assert.equal(ctx.getCardFullImagePath(customWebpCard), 'assets/cards/display-3-chrome-hits/custom_99.webp');
+
+  ctx.state.statusOverrides['c-missing'] = { missing: false, serial: '02/5', photoExt: 'webp', updatedAt: 1000 };
+  assert.equal(ctx.getCardFullImagePath(filledSlotCard), 'assets/cards/display-1-moon-girl/mg_red.webp');
+
+  // isOverrideMatchingBase must NOT prune photoExt: 'webp' overrides on owned .jpg base cards
+  ctx.state.statusOverrides['c-base-priced'] = { missing: false, serial: '12/50', photoExt: 'webp', updatedAt: 1000 };
+  assert.equal(ctx.isOverrideMatchingBase('c-base-priced', ctx.state.statusOverrides['c-base-priced']), false);
+
+  // clearFailedImageCacheForCard must clear .webp, .jpg, and thumb .webp entries
+  ctx.failedCardImageUrls.add('assets/cards/display-1-moon-girl/mg_red.webp');
+  ctx.failedCardImageUrls.add('assets/cards/display-1-moon-girl/mg_red.webp?v=123');
+  ctx.failedCardImageUrls.add('assets/cards/display-1-moon-girl/mg_red.jpg');
+  ctx.failedCardImageUrls.add('assets/thumbs/display-1-moon-girl/mg_red.webp');
+  ctx.clearFailedImageCacheForCard(filledSlotCard);
+  assert.equal(ctx.failedCardImageUrls.size, 0, 'clearFailedImageCacheForCard must clear .webp, .jpg, and thumb URLs');
+
+  // attachSmartImage must load .webp for filled slot and .jpg directly for legacy card (no extra 404 probe)
+  const webpImg = { src: '', onload: null, onerror: null };
+  ctx.attachSmartImage(webpImg, filledSlotCard, null, false);
+  assert.equal(webpImg.src, 'assets/cards/display-1-moon-girl/mg_red.webp');
+
+  ctx.state.statusOverrides['c-base-priced'] = undefined;
+  const legacyImg = { src: '', onload: null, onerror: null };
+  ctx.attachSmartImage(legacyImg, legacyJpgCard, null, false);
+  assert.equal(legacyImg.src, 'assets/cards/display-3-chrome-hits/wolv_gold.jpg');
+
+  // Editing serial on filled .webp slot via applyPendingCardStatus must preserve photoExt: 'webp'
+  ctx.openCardModal(filledSlotCard, false);
+  ctx.getEl('status-serial-input').value = '03/5';
+  ctx.applyPendingCardStatus(filledSlotCard);
+  assert.equal(ctx.state.statusOverrides['c-missing'].photoExt, 'webp');
+  assert.equal(ctx.state.statusOverrides['c-missing'].serial, '03/5');
+});
+
+test('window.VAULT_IMPORT_BRIDGE exposes full contract with zero GBP helpers and updates state cleanly', async () => {
+  const sentDispatches = [];
+  const ctx = loadAppContext({
+    fetchImpl: async (url, opts) => {
+      const u = String(url);
+      if (u.includes('import-manifest.json')) {
+        return { ok: false, status: 404 };
+      }
+      if (u.includes('checklist-ref.json')) {
+        return { ok: true, status: 200, json: async () => ({ base: {}, baseParallels: {}, insertParallels: {} }) };
+      }
+      if (u.includes('/dispatches')) {
+        sentDispatches.push(JSON.parse(opts.body));
+        return { ok: true, status: 204 };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }
+  });
+  ctx.state.gh = { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_owner', hasWrite: true };
+  ctx.state.animationsPaused = true;
+
+  const bridge = ctx.getBridge();
+  assert.ok(bridge, 'window.VAULT_IMPORT_BRIDGE must be defined');
+
+  const requiredFns = [
+    'getCatalogSnapshot',
+    'loadImportManifest',
+    'hasGitHubEditPermissions',
+    'getGitHubConfig',
+    'applyCommittedBatch',
+    'dispatchUnpricedRevaluation',
+    'openModalDialog',
+    'closeModalDialog',
+    'showToast',
+    'burstConfetti',
+    'getCardFullImagePath',
+    'getThumbRepoPath',
+    'getCardSerial',
+    'isCardMissing',
+    'attachSmartImage',
+    'ensureChecklistRefLoaded'
+  ];
+  for (const name of requiredFns) {
+    assert.equal(typeof bridge[name], 'function', `Missing bridge method: ${name}`);
+  }
+
+  // Strict money-free separation
+  for (const forbidden of ['fmtGBP', 'getCardValMeta', 'getCardValBounds', 'cardVal', 'sumVals']) {
+    assert.equal(forbidden in bridge, false, `Bridge must not expose money helper ${forbidden}`);
+  }
+
+  // Shallow config copy
+  const cfg = bridge.getGitHubConfig();
+  assert.deepEqual({ ...cfg }, { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_owner' });
+  cfg.token = 'mutated';
+  assert.equal(ctx.state.gh.token, 'ghp_owner');
+
+  // 404 import manifest returns clean empty manifest
+  const manifest = await bridge.loadImportManifest();
+  assert.deepEqual(JSON.parse(JSON.stringify(manifest)), { version: 1, updatedAt: 0, sourceHashes: {}, cropDHashes: {} });
+
+  // Catalog snapshot
+  const snap = await bridge.getCatalogSnapshot();
+  assert.ok(snap.checklistRef);
+  assert.ok(Array.isArray(snap.displays));
+  assert.ok(Array.isArray(snap.baseCards));
+  assert.ok(Array.isArray(snap.cards));
+
+  // applyCommittedBatch clears ghKnownShas, marks recentUploads, syncs CARDS
+  const shaKeyCustom = ctx.getShaCacheKey('devkss', 'kandy-and-hope-marvel-vault', 'main', 'js/custom-cards.json');
+  const shaKeyStatus = ctx.getShaCacheKey('devkss', 'kandy-and-hope-marvel-vault', 'main', 'js/collection-status.json');
+  const shaKeyManifest = ctx.getShaCacheKey('devkss', 'kandy-and-hope-marvel-vault', 'main', 'js/import-manifest.json');
+  ctx.ghKnownShas[shaKeyCustom] = 'old-1';
+  ctx.ghKnownShas[shaKeyStatus] = 'old-2';
+  ctx.ghKnownShas[shaKeyManifest] = 'old-3';
+
+  const newCustom = {
+    id: 'custom-new-1',
+    display: 3,
+    owner: 'Kandy',
+    set: '2026 Topps Chrome Marvel',
+    cardNum: '#13',
+    character: 'Black Cat',
+    parallel: 'Purple X-Fractor',
+    serial: '72/75',
+    printRun: 75,
+    tags: [],
+    folder: 'display-3-chrome-hits',
+    baseFilename: 'custom_bc',
+    recommendedPath: 'assets/cards/display-3-chrome-hits/custom_bc.webp',
+    missing: false,
+    isCustom: true
+  };
+  await bridge.applyCommittedBatch({
+    updatedCustomStore: { cards: [newCustom], deletedIds: [] },
+    updatedStatusOverrides: { 'c-missing': { missing: false, serial: '01/5', photoExt: 'webp', updatedAt: 999 } },
+    uploadedImagePaths: ['assets/cards/display-3-chrome-hits/custom_bc.webp', 'assets/thumbs/display-3-chrome-hits/custom_bc.webp']
+  });
+
+  assert.equal(ctx.ghKnownShas[shaKeyCustom], undefined);
+  assert.equal(ctx.ghKnownShas[shaKeyStatus], undefined);
+  assert.equal(ctx.ghKnownShas[shaKeyManifest], undefined);
+  assert.ok(ctx.state.recentUploads['assets/cards/display-3-chrome-hits/custom_bc.webp'] > 0);
+  assert.ok(ctx.getCards().some(c => c.id === 'custom-new-1'));
+  assert.equal(ctx.state.statusOverrides['c-missing'].photoExt, 'webp');
+
+  // dispatchUnpricedRevaluation triggers revalue-vault.yml with mode: 'unpriced'
+  await bridge.dispatchUnpricedRevaluation();
+  assert.deepEqual(JSON.parse(JSON.stringify(sentDispatches[0])), { ref: 'main', inputs: { mode: 'unpriced' } });
+});
+
+test('single-card Photo Swap clears stale photoExt webp when saving .jpg on a filled data.js slot', async () => {
+  const putCalls = [];
+  class MockImage {
+    set src(_v) {
+      queueMicrotask(() => { if (typeof this.onerror === 'function') this.onerror(); });
+    }
+  }
+  const ctx = loadAppContext({
+    ImageImpl: MockImage,
+    fetchImpl: async (url, opts) => {
+      const u = String(url);
+      if (opts && opts.method === 'PUT') {
+        putCalls.push({ url: u, body: JSON.parse(opts.body) });
+        return { ok: true, status: 200, json: async () => ({ content: { sha: 'new-sha' } }) };
+      }
+      if (u.includes('/contents/')) {
+        return { ok: true, status: 200, json: async () => ([{ path: 'js/collection-status.json', sha: 'old-status-sha' }]) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }
+  });
+  ctx.fireDomReady();
+  ctx.state.gh = { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_owner', hasWrite: true };
+  ctx.state.animationsPaused = true;
+  ctx.state.statusOverrides['c-missing'] = { missing: false, serial: '01/5', photoExt: 'webp', updatedAt: 100 };
+
+  const filledSlot = {
+    id: 'c-missing',
+    display: 1,
+    owner: 'Hope',
+    set: '2026 Topps Chrome Marvel',
+    cardNum: '#138',
+    character: 'Moon Girl',
+    subset: 'Base',
+    parallel: 'Red Refractor',
+    serial: '/5',
+    printRun: 5,
+    tags: [],
+    folder: 'display-1-moon-girl',
+    baseFilename: 'mg_red',
+    recommendedPath: 'assets/cards/display-1-moon-girl/mg_red.jpg',
+    missing: true
+  };
+  ctx.openCardModal(filledSlot, false);
+  assert.equal(ctx.getEl('modal-filepath').textContent, 'assets/cards/display-1-moon-girl/mg_red.webp');
+
+  ctx.state.stagedCardPhoto = {
+    rawBlob: new Blob(['fake'], { type: 'image/jpeg' }),
+    previewUrl: '',
+    outBlob: new Blob(['jpg-bytes'], { type: 'image/jpeg' }),
+    outBase64: 'SlBHLUJZVEVT'
+  };
+
+  await ctx.getEl('modal-save-gh-btn').dispatch('click');
+  // Allow async click handler to settle
+  await new Promise(r => setTimeout(r, 30));
+
+  assert.equal('photoExt' in (ctx.state.statusOverrides['c-missing'] || {}), false, `Stale photoExt: webp must be cleared after single-card .jpg swap (status=${ctx.getEl('modal-upload-status').textContent})`);
+  const statusPut = putCalls.find(c => c.url.includes('js/collection-status.json'));
+  assert.ok(statusPut, 'js/collection-status.json must be synced to clear stale photoExt: webp');
+  const decodedStatus = JSON.parse(Buffer.from(statusPut.body.content, 'base64').toString('utf8'));
+  assert.equal('photoExt' in (decodedStatus['c-missing'] || {}), false);
+  assert.equal(ctx.getEl('modal-filepath').textContent, 'assets/cards/display-1-moon-girl/mg_red.jpg');
 });
