@@ -35,6 +35,17 @@ import {
   downloadXmlManifest,
   writeApprovedOutputsToFolder
 } from '../js/importer/xml-export.js';
+import {
+  transformNormalizedBox,
+  transformNormalizedQuad,
+  expandNormalizedBox,
+  detectAlreadyCropped,
+  validateQuadGeometry,
+  computeHomographyMatrix,
+  warpRgbaPureJs,
+  computeDHashFromRgba,
+  applyPureJsEnhancement
+} from '../js/importer/vision-crop.js';
 
 const TEST_PAT = 'ghp_secretTestOwnerToken1234567890';
 const TEST_GEMINI_KEY = 'AIzaSyFakeSecretGeminiKeyValue987654321';
@@ -1987,4 +1998,280 @@ test('writeApprovedOutputsToFolder writes .webp strictly for approved records wi
   assert.equal(writes.every(w => w.closed === true), true);
   assert.deepEqual(writes[0].chunks[0], { tag: 'wolverine' });
   assert.equal(writes[3].chunks[0], xml);
+});
+
+// ============================================================================
+// Task 5: Vision Crop, 4-Point Homography Deskew & Enhancement (js/importer/vision-crop.js)
+// ============================================================================
+
+test('transformNormalizedBox and transformNormalizedQuad apply exact clockwise 0/90/180/270 transforms and reorder corners', () => {
+  const box = [100, 200, 900, 700];
+  assert.deepEqual(transformNormalizedBox(box, 0), [100, 200, 900, 700]);
+  assert.deepEqual(transformNormalizedBox(box, 90), [200, 100, 700, 900]);
+  assert.deepEqual(transformNormalizedBox(box, 180), [100, 300, 900, 800]);
+  assert.deepEqual(transformNormalizedBox(box, 270), [300, 100, 800, 900]);
+  assert.deepEqual(transformNormalizedBox(box, 360), [100, 200, 900, 700]);
+  assert.equal(transformNormalizedBox(null, 0), null);
+  assert.equal(transformNormalizedBox([100, 200, 900], 90), null);
+  assert.equal(transformNormalizedBox([100, NaN, 900, 700], 0), null);
+
+  // Tilted portrait quad [tl, tr, br, bl] in normalized [y, x]
+  const quad = [[112, 248], [116, 722], [938, 725], [934, 245]];
+  assert.deepEqual(transformNormalizedQuad(quad, 0), quad);
+
+  // 90 deg CW: (y', x') = (x, 1000 - y)
+  // old bl [934,245] -> [245,66] (tl)
+  // old tl [112,248] -> [248,888] (tr)
+  // old tr [116,722] -> [722,884] (br)
+  // old br [938,725] -> [725,62] (bl)
+  assert.deepEqual(transformNormalizedQuad(quad, 90), [
+    [245, 66],
+    [248, 888],
+    [722, 884],
+    [725, 62]
+  ]);
+
+  // 180 deg CW: (y', x') = (1000 - y, 1000 - x)
+  // old br [938,725] -> [62,275] (tl)
+  // old bl [934,245] -> [66,755] (tr)
+  // old tl [112,248] -> [888,752] (br)
+  // old tr [116,722] -> [884,278] (bl)
+  assert.deepEqual(transformNormalizedQuad(quad, 180), [
+    [62, 275],
+    [66, 755],
+    [888, 752],
+    [884, 278]
+  ]);
+
+  // 270 deg CW: (y', x') = (1000 - x, y)
+  // old tr [116,722] -> [278,116] (tl)
+  // old br [938,725] -> [275,938] (tr)
+  // old bl [934,245] -> [755,934] (br)
+  // old tl [112,248] -> [752,112] (bl)
+  assert.deepEqual(transformNormalizedQuad(quad, 270), [
+    [278, 116],
+    [275, 938],
+    [755, 934],
+    [752, 112]
+  ]);
+  assert.equal(transformNormalizedQuad([[0, 0], [1, 1]], 0), null);
+});
+
+test('expandNormalizedBox expands by padFraction on each side and clamps to [0, 1000]', () => {
+  assert.deepEqual(expandNormalizedBox([200, 300, 700, 600], 0.1), [150, 270, 750, 630]);
+  assert.deepEqual(expandNormalizedBox([50, 40, 960, 950], 0.18), [0, 0, 1000, 1000]);
+  assert.deepEqual(expandNormalizedBox([200, 200, 700, 700]), [110, 110, 790, 790]);
+  assert.equal(expandNormalizedBox(null, 0.18), null);
+});
+
+test('detectAlreadyCropped detects portrait/landscape scans and rejects raw overhead photos', () => {
+  assert.equal(detectAlreadyCropped(1000, 1400, [10, 12, 990, 988], 'portrait'), true);
+  assert.equal(detectAlreadyCropped(1000, 1400, [30, 30, 970, 970], 'portrait'), true);
+  assert.equal(detectAlreadyCropped(1000, 1400, [31, 10, 990, 990], 'portrait'), false);
+  assert.equal(detectAlreadyCropped(1400, 1000, [0, 0, 1000, 1000], 'landscape'), true);
+  assert.equal(detectAlreadyCropped(1400, 1000, [0, 0, 1000, 1000], 'portrait'), false);
+  assert.equal(detectAlreadyCropped(3000, 4000, [112, 248, 938, 725], 'portrait'), false);
+  assert.equal(detectAlreadyCropped(3000, 4000, [0, 0, 1000, 1000], 'portrait'), true);
+  assert.equal(detectAlreadyCropped(2000, 4000, [0, 0, 1000, 1000], 'portrait'), false);
+  assert.equal(detectAlreadyCropped(0, 1400, [0, 0, 1000, 1000], 'portrait'), false);
+});
+
+test('validateQuadGeometry validates convex aspect and interior angles for portrait and landscape quads', () => {
+  const validPortrait = [[100, 100], [350, 100], [350, 450], [100, 450]];
+  const pv = validateQuadGeometry(validPortrait, 'portrait');
+  assert.equal(pv.valid, true);
+  assert.ok(Math.abs(pv.aspectRatio - (2.5 / 3.5)) < 0.001);
+  assert.ok(pv.maxAngleDeviation < 0.001);
+
+  const validLandscape = [[100, 100], [450, 100], [450, 350], [100, 350]];
+  const lv = validateQuadGeometry(validLandscape, 'landscape');
+  assert.equal(lv.valid, true);
+  assert.ok(Math.abs(lv.aspectRatio - (3.5 / 2.5)) < 0.001);
+
+  // Distorted / narrow aspect rejected
+  const narrow = [[100, 100], [200, 100], [200, 450], [100, 450]];
+  assert.equal(validateQuadGeometry(narrow, 'portrait').valid, false);
+
+  // Skewed angle > 15 degrees rejected
+  const skewed = [[100, 100], [350, 100], [470, 450], [220, 450]];
+  const sv = validateQuadGeometry(skewed, 'portrait');
+  assert.equal(sv.valid, false);
+  assert.ok(sv.maxAngleDeviation > 15);
+
+  // Non-convex (bowtie / dented) rejected
+  const bowtie = [[100, 100], [350, 450], [350, 100], [100, 450]];
+  assert.equal(validateQuadGeometry(bowtie, 'portrait').valid, false);
+
+  const concave = [[100, 100], [350, 100], [220, 220], [100, 450]];
+  assert.equal(validateQuadGeometry(concave, 'portrait').valid, false);
+});
+
+test('computeHomographyMatrix solves projective transforms accurately and rejects degenerate quads', () => {
+  const src = [[20, 20], [80, 20], [80, 120], [20, 120]];
+  const dst = [[0, 0], [50, 0], [50, 70], [0, 70]];
+  const H = computeHomographyMatrix(dst, src);
+  assert.ok(H instanceof Float64Array);
+  assert.equal(H.length, 9);
+
+  for (let i = 0; i < 4; i++) {
+    const [u, v] = dst[i];
+    const w = H[6] * u + H[7] * v + H[8];
+    const x = (H[0] * u + H[1] * v + H[2]) / w;
+    const y = (H[3] * u + H[4] * v + H[5]) / w;
+    assert.ok(Math.abs(x - src[i][0]) < 1e-6);
+    assert.ok(Math.abs(y - src[i][1]) < 1e-6);
+  }
+
+  assert.throws(() => computeHomographyMatrix([[0, 0], [10, 0], [20, 0], [30, 0]], src));
+});
+
+test('warpRgbaPureJs removes magenta mat completely and yields crisp white card pixels', () => {
+  const srcW = 100;
+  const srcH = 140;
+  const src = new Uint8ClampedArray(srcW * srcH * 4);
+  for (let y = 0; y < srcH; y++) {
+    for (let x = 0; x < srcW; x++) {
+      const idx = (y * srcW + x) * 4;
+      const insideCard = x >= 20 && x < 80 && y >= 20 && y < 120;
+      src[idx] = insideCard ? 245 : 200;
+      src[idx + 1] = insideCard ? 245 : 40;
+      src[idx + 2] = insideCard ? 245 : 180;
+      src[idx + 3] = 255;
+    }
+  }
+
+  const dstW = 50;
+  const dstH = 70;
+  const out = warpRgbaPureJs(src, srcW, srcH, [[20, 20], [80, 20], [80, 120], [20, 120]], dstW, dstH);
+  assert.ok(out instanceof Uint8ClampedArray);
+  assert.equal(out.length, dstW * dstH * 4);
+
+  let magentaCount = 0;
+  for (let i = 0; i < out.length; i += 4) {
+    const r = out[i];
+    const g = out[i + 1];
+    const b = out[i + 2];
+    const a = out[i + 3];
+    if (r > 180 && g < 100 && b > 140) magentaCount++;
+    assert.equal(r, 245);
+    assert.equal(g, 245);
+    assert.equal(b, 245);
+    assert.equal(a, 255);
+  }
+  assert.equal(magentaCount, 0);
+});
+
+test('computeDHashFromRgba produces dedupe-compatible 16-char hex hashes stable under brightness shift and distinct across patterns', () => {
+  const w = 64;
+  const h = 64;
+  const imgA = new Uint8ClampedArray(w * h * 4);
+  const imgABright = new Uint8ClampedArray(w * h * 4);
+  const imgB = new Uint8ClampedArray(w * h * 4);
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      const valA = Math.round(((x + y * 0.25) / (w + h * 0.25)) * 200);
+      imgA[idx] = valA;
+      imgA[idx + 1] = valA;
+      imgA[idx + 2] = valA;
+      imgA[idx + 3] = 255;
+
+      const valBright = Math.min(255, valA + 25);
+      imgABright[idx] = valBright;
+      imgABright[idx + 1] = valBright;
+      imgABright[idx + 2] = valBright;
+      imgABright[idx + 3] = 255;
+
+      // Distinct reversed + checkerboard pattern
+      const valB = (((Math.floor(x / 8) + Math.floor(y / 8)) % 2 === 0) ? 230 : 20);
+      imgB[idx] = valB;
+      imgB[idx + 1] = valB;
+      imgB[idx + 2] = valB;
+      imgB[idx + 3] = 255;
+    }
+  }
+
+  const hashA = computeDHashFromRgba(imgA, w, h);
+  const hashABright = computeDHashFromRgba(imgABright, w, h);
+  const hashB = computeDHashFromRgba(imgB, w, h);
+
+  assert.match(hashA, /^[0-9a-f]{16}$/);
+  assert.match(hashABright, /^[0-9a-f]{16}$/);
+  assert.match(hashB, /^[0-9a-f]{16}$/);
+  assert.ok(hammingDistanceHex64(hashA, hashABright) <= 2);
+  assert.ok(hammingDistanceHex64(hashA, hashB) > 10);
+
+  // Direct check with dedupe.js Layer 2 matcher
+  const index = buildVaultDedupeIndex({
+    cards: [{ id: 'c1', display: 3, set: '2026 Topps Chrome Marvel', cardNum: '#13', character: 'Black Cat', parallel: 'Purple', serial: '72/75', missing: false }],
+    manifest: { version: 1, cropDHashes: { c1: hashA } }
+  });
+  assert.equal(checkLayer2DHash(hashABright, index).matched, true);
+  assert.equal(checkLayer2DHash(hashB, index).matched, false);
+});
+
+test('applyPureJsEnhancement avoids NaN/out-of-range, lifts low-contrast serialRectPx, and leaves distant pixels untouched', () => {
+  const w = 100;
+  const h = 100;
+  const src = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      // Uniform mid-dark base with faint low-contrast stamped digits inside [60..90, 70..86]
+      let v = 40;
+      const inSerial = x >= 60 && x < 90 && y >= 70 && y < 86;
+      if (inSerial && ((x - 60) % 6 === 2 || (x - 60) % 6 === 3) && y >= 73 && y <= 82) {
+        v = 56; // faint +16 luminance difference
+      }
+      src[idx] = v;
+      src[idx + 1] = v;
+      src[idx + 2] = v;
+      src[idx + 3] = 255;
+    }
+  }
+
+  const serialRectPx = { x: 60, y: 70, width: 30, height: 16 };
+  const boostedOnly = applyPureJsEnhancement(src, w, h, {
+    enhance: false,
+    boostSerial: true,
+    serialRectPx
+  });
+
+  assert.equal(boostedOnly.length, src.length);
+  let srcMin = 255, srcMax = 0, outMin = 255, outMax = 0;
+  for (let y = 70; y < 86; y++) {
+    for (let x = 60; x < 90; x++) {
+      const idx = (y * w + x) * 4;
+      srcMin = Math.min(srcMin, src[idx]);
+      srcMax = Math.max(srcMax, src[idx]);
+      outMin = Math.min(outMin, boostedOnly[idx]);
+      outMax = Math.max(outMax, boostedOnly[idx]);
+    }
+  }
+  assert.ok((outMax - outMin) > (srcMax - srcMin) + 20, `Expected serial contrast lift: src=${srcMax - srcMin}, out=${outMax - outMin}`);
+
+  // Distant pixels outside the 10px feathered border must be completely untouched
+  for (let y = 0; y < 55; y++) {
+    for (let x = 0; x < 45; x++) {
+      const idx = (y * w + x) * 4;
+      assert.equal(boostedOnly[idx], src[idx]);
+      assert.equal(boostedOnly[idx + 1], src[idx + 1]);
+      assert.equal(boostedOnly[idx + 2], src[idx + 2]);
+      assert.equal(boostedOnly[idx + 3], 255);
+    }
+  }
+
+  // Full enhance + boost pass with specular highlight pixel stays valid integer in [0..255]
+  const noisy = new Uint8ClampedArray(src);
+  noisy[0] = 255; noisy[1] = 255; noisy[2] = 255; noisy[3] = 255;
+  const fullOut = applyPureJsEnhancement(noisy, w, h, {
+    enhance: true,
+    boostSerial: true,
+    serialRectPx
+  });
+  for (let i = 0; i < fullOut.length; i++) {
+    assert.equal(Number.isFinite(fullOut[i]), true);
+    assert.ok(fullOut[i] >= 0 && fullOut[i] <= 255);
+  }
 });
