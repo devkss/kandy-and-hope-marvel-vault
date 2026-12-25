@@ -5712,6 +5712,7 @@
         );
 
         let customCardDirty = false;
+        let recommendedPathChanged = false;
         if (targetCard.isCustom && targetCard.hasPhoto === false) {
           targetCard.hasPhoto = true;
           customCardDirty = true;
@@ -5721,10 +5722,16 @@
           targetCard.hasPhoto = true;
           targetCard.updatedAt = Date.now();
           customCardDirty = true;
+          recommendedPathChanged = true;
         }
         if (customCardDirty) {
           saveLocalCustomStore(state.customStore);
-          await saveCustomCardsToGitHub(`Update custom card photo metadata: ${targetCard.character} (${targetCard.cardNum})`).catch(() => {});
+          const customSyncPromise = saveCustomCardsToGitHub(`Update custom card photo metadata: ${targetCard.character} (${targetCard.cardNum})`);
+          if (recommendedPathChanged) {
+            await customSyncPromise;
+          } else {
+            await customSyncPromise.catch(() => {});
+          }
         }
 
         let statusDirty = false;
@@ -5903,13 +5910,38 @@
   });
 
   // Strict money-free bridge for lazy-loaded Batch Card Auto-Import Studio (js/importer/studio.js)
+  let repoCommitLockDepth = 0;
+
   async function withRepoCommitLock(taskFn) {
     const keys = ['js/custom-cards.json', 'js/collection-status.json', 'js/import-manifest.json'];
     const gate = Promise.all(keys.map(k => (ghWriteQueues[k] || Promise.resolve()).catch(() => {})));
-    const run = gate.then(taskFn);
+    const run = gate.then(async () => {
+      repoCommitLockDepth++;
+      try {
+        return await taskFn();
+      } finally {
+        repoCommitLockDepth--;
+      }
+    });
     const tail = run.catch(() => {});
     keys.forEach(k => { ghWriteQueues[k] = tail; });
     return run;
+  }
+
+  function isSameStatusOverrideEntry(a, b) {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    const aManual = isOverrideManualValue(a);
+    const bManual = isOverrideManualValue(b);
+    return (
+      Boolean(a.missing) === Boolean(b.missing) &&
+      (a.serial || '') === (b.serial || '') &&
+      (a.photoExt || '') === (b.photoExt || '') &&
+      aManual === bManual &&
+      (aManual ? (a.valLow || 0) : 0) === (bManual ? (b.valLow || 0) : 0) &&
+      (aManual ? (a.valHigh || 0) : 0) === (bManual ? (b.valHigh || 0) : 0) &&
+      (a.updatedAt || 0) === (b.updatedAt || 0)
+    );
   }
 
   window.VAULT_IMPORT_BRIDGE = {
@@ -5943,6 +5975,9 @@
       }
     },
     hasGitHubEditPermissions,
+    hasPendingLocalDrift() {
+      return computeLocalGitHubDrift().length > 0;
+    },
     getGitHubConfig() {
       return {
         owner: state.gh.owner,
@@ -5953,75 +5988,114 @@
     },
     withRepoCommitLock,
     async applyCommittedBatch({ updatedCustomStore, updatedStatusOverrides, uploadedImagePaths = [], sessionBlobs = null } = {}) {
-      if (updatedCustomStore && typeof updatedCustomStore === 'object') {
-        const cards = Array.isArray(updatedCustomStore.cards) ? updatedCustomStore.cards.map(c => ({ ...c })) : [];
-        const deletedIds = Array.isArray(updatedCustomStore.deletedIds) ? [...updatedCustomStore.deletedIds] : [];
-        state.customStore = { cards, deletedIds };
-        state.remoteCustomStore = { cards: cards.map(c => ({ ...c })), deletedIds: [...deletedIds] };
-        state.remoteCustomLoaded = true;
-        saveLocalCustomStore(state.customStore);
-      }
-      if (updatedStatusOverrides && typeof updatedStatusOverrides === 'object') {
-        const cloned = {};
-        Object.keys(updatedStatusOverrides).forEach(id => {
-          if (updatedStatusOverrides[id] && typeof updatedStatusOverrides[id] === 'object') {
-            cloned[id] = { ...updatedStatusOverrides[id] };
-          }
-        });
-        state.statusOverrides = cloned;
-        state.remoteStatusOverrides = Object.fromEntries(Object.entries(cloned).map(([k, v]) => [k, { ...v }]));
-        state.remoteStatusLoaded = true;
-        saveLocalStatusOverrides(state.statusOverrides);
-      }
+      const runApply = async () => {
+        if (updatedCustomStore && typeof updatedCustomStore === 'object') {
+          const prevLocalCards = Array.isArray(state.customStore?.cards) ? state.customStore.cards : [];
+          const prevRemoteCustomIds = new Set((state.remoteCustomStore?.cards || []).map(c => c && c.id).filter(Boolean));
+          const prevRemoteCustomLoaded = Boolean(state.remoteCustomLoaded);
 
-      const owner = state.gh.owner;
-      const repo = state.gh.repo;
-      const branch = state.gh.branch || 'main';
-      if (owner && repo) {
-        ['js/custom-cards.json', 'js/collection-status.json', 'js/import-manifest.json'].forEach(p => {
-          delete ghKnownShas[getShaCacheKey(owner, repo, branch, p)];
-        });
-        (uploadedImagePaths || []).forEach(p => {
-          delete ghKnownShas[getShaCacheKey(owner, repo, branch, p)];
-        });
-      }
+          const nextRemoteCards = Array.isArray(updatedCustomStore.cards) ? updatedCustomStore.cards.map(c => ({ ...c })) : [];
+          const nextRemoteDeleted = Array.isArray(updatedCustomStore.deletedIds) ? [...updatedCustomStore.deletedIds] : [];
+          const nextRemoteCardIds = new Set(nextRemoteCards.map(c => c && c.id).filter(Boolean));
+          const nextRemoteDeletedSet = new Set(nextRemoteDeleted);
 
-      const uploadedSet = new Set(uploadedImagePaths || []);
-      uploadedSet.forEach(p => {
-        if (p) markRecentUpload(p);
-      });
-      state.recentUploads = loadRecentUploads();
+          // Preserve unsynced local-only custom cards not touched or deleted by the committed batch.
+          const preservedLocalCards = prevLocalCards
+            .filter(c => c && c.id && !nextRemoteCardIds.has(c.id) && !nextRemoteDeletedSet.has(c.id) && (!prevRemoteCustomLoaded || !prevRemoteCustomIds.has(c.id)))
+            .map(c => ({ ...c }));
 
-      syncCardsArray();
-
-      if (uploadedSet.size > 0) {
-        CARDS.forEach(c => {
-          if (uploadedSet.has(getCardFullImagePath(c)) || uploadedSet.has(getThumbRepoPath(c))) {
-            clearFailedImageCacheForCard(c);
-          }
-        });
-      }
-
-      if (sessionBlobs) {
-        const entries = sessionBlobs instanceof Map
-          ? [...sessionBlobs.entries()]
-          : Object.entries(sessionBlobs);
-        const syncedAt = Date.now();
-        for (const [cardId, blob] of entries) {
-          if (!cardId || !blob) continue;
-          setSessionPhoto(cardId, blob);
-          state.realPhotoLoaded[cardId] = true;
-          const card = CARDS_BY_ID.get(cardId);
-          if (card) clearFailedImageCacheForCard(card);
-          await saveLocalPhotoBlob(cardId, blob, syncedAt);
+          state.remoteCustomStore = { cards: nextRemoteCards.map(c => ({ ...c })), deletedIds: [...nextRemoteDeleted] };
+          state.remoteCustomLoaded = true;
+          state.customStore = { cards: [...nextRemoteCards, ...preservedLocalCards], deletedIds: [...nextRemoteDeleted] };
+          saveLocalCustomStore(state.customStore);
         }
-        await refreshPendingLocalPhotosCount();
-      }
+        if (updatedStatusOverrides && typeof updatedStatusOverrides === 'object') {
+          const prevLocalStatus = state.statusOverrides && typeof state.statusOverrides === 'object' ? state.statusOverrides : {};
+          const prevRemoteStatus = state.remoteStatusOverrides && typeof state.remoteStatusOverrides === 'object' ? state.remoteStatusOverrides : {};
+          const prevRemoteStatusLoaded = Boolean(state.remoteStatusLoaded);
 
-      renderActiveTab();
-      updatePhotoCounter();
-      updateDriftIndicatorUI();
-      burstConfetti();
+          const nextRemote = {};
+          Object.keys(updatedStatusOverrides).forEach(id => {
+            if (updatedStatusOverrides[id] && typeof updatedStatusOverrides[id] === 'object') {
+              nextRemote[id] = { ...updatedStatusOverrides[id] };
+            }
+          });
+          const mergedLocal = Object.fromEntries(Object.entries(nextRemote).map(([k, v]) => [k, { ...v }]));
+
+          // Preserve unsynced local status overrides for cards not updated by this batch.
+          Object.keys(prevLocalStatus).forEach(id => {
+            const loc = prevLocalStatus[id];
+            if (!loc || typeof loc !== 'object') return;
+            const prevRem = prevRemoteStatusLoaded ? prevRemoteStatus[id] : undefined;
+            const newRem = nextRemote[id];
+            if (prevRemoteStatusLoaded) {
+              const touchedByBatch = !isSameStatusOverrideEntry(prevRem, newRem);
+              const differsFromPrevRemote = !isSameStatusOverrideEntry(loc, prevRem);
+              if (!touchedByBatch && differsFromPrevRemote) {
+                mergedLocal[id] = { ...loc };
+              }
+            } else if (!newRem) {
+              mergedLocal[id] = { ...loc };
+            }
+          });
+
+          state.remoteStatusOverrides = nextRemote;
+          state.remoteStatusLoaded = true;
+          state.statusOverrides = mergedLocal;
+          saveLocalStatusOverrides(state.statusOverrides);
+        }
+
+        const owner = state.gh.owner;
+        const repo = state.gh.repo;
+        const branch = state.gh.branch || 'main';
+        if (owner && repo) {
+          ['js/custom-cards.json', 'js/collection-status.json', 'js/import-manifest.json'].forEach(p => {
+            delete ghKnownShas[getShaCacheKey(owner, repo, branch, p)];
+          });
+          (uploadedImagePaths || []).forEach(p => {
+            delete ghKnownShas[getShaCacheKey(owner, repo, branch, p)];
+          });
+        }
+
+        const uploadedSet = new Set(uploadedImagePaths || []);
+        uploadedSet.forEach(p => {
+          if (p) markRecentUpload(p);
+        });
+        state.recentUploads = loadRecentUploads();
+
+        syncCardsArray();
+
+        if (uploadedSet.size > 0) {
+          CARDS.forEach(c => {
+            if (uploadedSet.has(getCardFullImagePath(c)) || uploadedSet.has(getThumbRepoPath(c))) {
+              clearFailedImageCacheForCard(c);
+            }
+          });
+        }
+
+        if (sessionBlobs) {
+          const entries = sessionBlobs instanceof Map
+            ? [...sessionBlobs.entries()]
+            : Object.entries(sessionBlobs);
+          const syncedAt = Date.now();
+          for (const [cardId, blob] of entries) {
+            if (!cardId || !blob) continue;
+            setSessionPhoto(cardId, blob);
+            state.realPhotoLoaded[cardId] = true;
+            const card = CARDS_BY_ID.get(cardId);
+            if (card) clearFailedImageCacheForCard(card);
+            await saveLocalPhotoBlob(cardId, blob, syncedAt);
+          }
+          await refreshPendingLocalPhotosCount();
+        }
+
+        renderActiveTab();
+        updatePhotoCounter();
+        updateDriftIndicatorUI();
+        burstConfetti();
+      };
+
+      return repoCommitLockDepth > 0 ? runApply() : withRepoCommitLock(runApply);
     },
     dispatchUnpricedRevaluation() {
       return dispatchValuationWorkflow('unpriced');

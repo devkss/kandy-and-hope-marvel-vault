@@ -158,6 +158,7 @@ function loadAppContext(opts = {}) {
     attachSmartImage: typeof attachSmartImage === 'function' ? attachSmartImage : null,
     failedCardImageUrls: typeof failedCardImageUrls !== 'undefined' ? failedCardImageUrls : null,
     ghKnownShas: typeof ghKnownShas !== 'undefined' ? ghKnownShas : null,
+    ghWriteQueues: typeof ghWriteQueues !== 'undefined' ? ghWriteQueues : null,
     getShaCacheKey: typeof getShaCacheKey === 'function' ? getShaCacheKey : null,
     getCards: () => CARDS,
     getBridge: () => window.VAULT_IMPORT_BRIDGE || null,
@@ -822,4 +823,209 @@ test('single-card Photo Swap clears stale photoExt webp when saving .jpg on a fi
   const decodedStatus = JSON.parse(Buffer.from(statusPut.body.content, 'base64').toString('utf8'));
   assert.equal('photoExt' in (decodedStatus['c-missing'] || {}), false);
   assert.equal(ctx.getEl('modal-filepath').textContent, 'assets/cards/display-1-moon-girl/mg_red.jpg');
+});
+
+test('applyCommittedBatch preserves unsynced local custom card and status override and exposes hasPendingLocalDrift', async () => {
+  const ctx = loadAppContext();
+  ctx.state.gh = { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_owner', hasWrite: true };
+  ctx.state.animationsPaused = true;
+
+  // Seed loaded remote state and unsynced local edits on unrelated cards
+  ctx.state.remoteCustomStore = { cards: [], deletedIds: [] };
+  ctx.state.remoteCustomLoaded = true;
+  ctx.state.customStore = {
+    cards: [
+      {
+        id: 'custom-local-only',
+        display: 3,
+        owner: 'Kandy',
+        set: '2026 Topps Chrome Marvel',
+        cardNum: '#25',
+        character: 'Nightcrawler',
+        parallel: 'Blue Refractor',
+        serial: '10/150',
+        printRun: 150,
+        tags: [],
+        folder: 'display-3-chrome-hits',
+        baseFilename: 'custom_nc',
+        recommendedPath: 'assets/cards/display-3-chrome-hits/custom_nc.jpg',
+        missing: false,
+        isCustom: true,
+        updatedAt: 500
+      }
+    ],
+    deletedIds: []
+  };
+  ctx.state.remoteStatusOverrides = {
+    'c-legacy-zero': { missing: false, serial: 'Unnumbered', updatedAt: 100 }
+  };
+  ctx.state.remoteStatusLoaded = true;
+  ctx.state.statusOverrides = {
+    'c-legacy-zero': { missing: false, serial: 'Unnumbered', updatedAt: 100 },
+    'c-base-priced': { missing: false, serial: '01/50', updatedAt: 550 }
+  };
+
+  const bridge = ctx.getBridge();
+  assert.equal(typeof bridge.hasPendingLocalDrift, 'function', 'hasPendingLocalDrift must be exposed on VAULT_IMPORT_BRIDGE');
+  assert.equal(bridge.hasPendingLocalDrift(), true);
+
+  await bridge.applyCommittedBatch({
+    updatedCustomStore: {
+      cards: [
+        {
+          id: 'custom-batch-committed',
+          display: 3,
+          owner: 'Kandy',
+          set: '2026 Topps Chrome Marvel',
+          cardNum: '#13',
+          character: 'Black Cat',
+          parallel: 'Purple X-Fractor',
+          serial: '72/75',
+          printRun: 75,
+          tags: [],
+          folder: 'display-3-chrome-hits',
+          baseFilename: 'custom_bc',
+          recommendedPath: 'assets/cards/display-3-chrome-hits/custom_bc.webp',
+          missing: false,
+          isCustom: true,
+          updatedAt: 900
+        }
+      ],
+      deletedIds: []
+    },
+    updatedStatusOverrides: {
+      'c-legacy-zero': { missing: false, serial: 'Unnumbered', updatedAt: 100 },
+      'c-missing': { missing: false, serial: '03/5', photoExt: 'webp', updatedAt: 900 }
+    },
+    uploadedImagePaths: ['assets/cards/display-3-chrome-hits/custom_bc.webp']
+  });
+
+  // Batch items applied cleanly
+  const customIds = ctx.state.customStore.cards.map(c => c.id);
+  assert.ok(customIds.includes('custom-batch-committed'));
+  assert.equal(ctx.state.statusOverrides['c-missing'].photoExt, 'webp');
+
+  // Unsynced local-only items preserved in local state while remote snapshots match committed remote
+  assert.ok(customIds.includes('custom-local-only'), 'Unsynced local-only custom card must be preserved');
+  assert.equal(ctx.state.statusOverrides['c-base-priced'].serial, '01/50', 'Unsynced local status override must be preserved');
+  assert.equal(ctx.state.remoteCustomStore.cards.some(c => c.id === 'custom-local-only'), false);
+  assert.equal('c-base-priced' in ctx.state.remoteStatusOverrides, false);
+  assert.equal(bridge.hasPendingLocalDrift(), true);
+});
+
+test('re-entrant withRepoCommitLock around applyCommittedBatch completes without deadlock and clears ghKnownShas', async () => {
+  const ctx = loadAppContext();
+  ctx.state.gh = { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_owner', hasWrite: true };
+  ctx.state.animationsPaused = true;
+
+  const shaKeyCustom = ctx.getShaCacheKey('devkss', 'kandy-and-hope-marvel-vault', 'main', 'js/custom-cards.json');
+  const shaKeyStatus = ctx.getShaCacheKey('devkss', 'kandy-and-hope-marvel-vault', 'main', 'js/collection-status.json');
+  const shaKeyManifest = ctx.getShaCacheKey('devkss', 'kandy-and-hope-marvel-vault', 'main', 'js/import-manifest.json');
+  ctx.ghKnownShas[shaKeyCustom] = 'sha-c';
+  ctx.ghKnownShas[shaKeyStatus] = 'sha-s';
+  ctx.ghKnownShas[shaKeyManifest] = 'sha-m';
+
+  const bridge = ctx.getBridge();
+  const order = [];
+  const lockPromise = bridge.withRepoCommitLock(async () => {
+    order.push('lock-enter');
+    await bridge.applyCommittedBatch({
+      updatedCustomStore: { cards: [], deletedIds: [] },
+      updatedStatusOverrides: {},
+      uploadedImagePaths: []
+    });
+    order.push('after-apply');
+    return 'ok';
+  });
+
+  const result = await Promise.race([
+    lockPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('Deadlock detected in re-entrant withRepoCommitLock')), 250))
+  ]);
+  assert.equal(result, 'ok');
+  assert.deepEqual(order, ['lock-enter', 'after-apply']);
+  assert.equal(ctx.ghKnownShas[shaKeyCustom], undefined);
+  assert.equal(ctx.ghKnownShas[shaKeyStatus], undefined);
+  assert.equal(ctx.ghKnownShas[shaKeyManifest], undefined);
+
+  // Standalone applyCommittedBatch auto-acquires lock and waits behind an active ghWriteQueues entry
+  let releaseGate;
+  let applyFinished = false;
+  ctx.ghKnownShas[shaKeyStatus] = 'sha-pending';
+  ctx.ghWriteQueues['js/collection-status.json'] = new Promise(resolve => { releaseGate = resolve; });
+  const standalonePromise = bridge.applyCommittedBatch({
+    updatedCustomStore: { cards: [], deletedIds: [] },
+    updatedStatusOverrides: {},
+    uploadedImagePaths: []
+  }).then(() => { applyFinished = true; });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(applyFinished, false, 'Standalone applyCommittedBatch must wait for active overlay write queue');
+  releaseGate();
+  await standalonePromise;
+  assert.equal(applyFinished, true);
+  assert.equal(ctx.ghKnownShas[shaKeyStatus], undefined);
+});
+
+test('single-card Photo Swap surfaces saveCustomCardsToGitHub failure when recommendedPath changes from .webp to .jpg', async () => {
+  class MockImage {
+    set src(_v) {
+      queueMicrotask(() => { if (typeof this.onerror === 'function') this.onerror(); });
+    }
+  }
+  const ctx = loadAppContext({
+    ImageImpl: MockImage,
+    fetchImpl: async (url, opts) => {
+      const u = String(url);
+      if (opts && opts.method === 'PUT') {
+        if (u.includes('js/custom-cards.json')) {
+          return { ok: false, status: 500, json: async () => ({ message: 'custom-cards.json sync boom' }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ content: { sha: 'new-sha' } }) };
+      }
+      if (u.includes('/contents/')) {
+        return { ok: true, status: 200, json: async () => ([{ path: 'js/custom-cards.json', sha: 'old-custom-sha' }]) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }
+  });
+  ctx.fireDomReady();
+  ctx.state.gh = { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_owner', hasWrite: true };
+  ctx.state.animationsPaused = true;
+
+  const customWebp = {
+    id: 'custom-webp-swap',
+    display: 3,
+    owner: 'Kandy',
+    set: '2026 Topps Chrome Marvel',
+    cardNum: '#13',
+    character: 'Black Cat',
+    subset: 'Base Parallel',
+    parallel: 'Purple X-Fractor',
+    serial: '72/75',
+    printRun: 75,
+    tags: [],
+    folder: 'display-3-chrome-hits',
+    baseFilename: 'custom_bc',
+    recommendedPath: 'assets/cards/display-3-chrome-hits/custom_bc.webp',
+    hasPhoto: true,
+    missing: false,
+    isCustom: true
+  };
+  ctx.state.customStore = { cards: [customWebp], deletedIds: [] };
+  ctx.syncCardsArray();
+  ctx.openCardModal(customWebp, false);
+
+  ctx.state.stagedCardPhoto = {
+    rawBlob: new Blob(['fake'], { type: 'image/jpeg' }),
+    previewUrl: '',
+    outBlob: new Blob(['jpg-bytes'], { type: 'image/jpeg' }),
+    outBase64: 'SlBHLUJZVEVT'
+  };
+
+  await ctx.getEl('modal-save-gh-btn').dispatch('click');
+  await new Promise(r => setTimeout(r, 30));
+
+  const statusEl = ctx.getEl('modal-upload-status');
+  assert.match(statusEl.textContent, /Upload failed.*custom-cards\.json sync boom/i, 'Failure syncing recommendedPath change must surface to modal-upload-status');
+  assert.match(statusEl.className, /\berr\b/);
 });
