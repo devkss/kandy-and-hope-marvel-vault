@@ -210,8 +210,9 @@ export function buildImportXmlManifest(records, { sourceFolder = '', generatedAt
 
     let exportFilename = '';
     if (isCommitted) {
-      if (r.exportFilename) {
-        exportFilename = String(r.exportFilename);
+      const presetName = r.exportFilename ? String(r.exportFilename).replace(/^.*[/\\]/, '').trim() : '';
+      if (presetName && !usedFilenames.has(presetName.toLowerCase())) {
+        exportFilename = presetName;
         usedFilenames.add(exportFilename.toLowerCase());
       } else {
         exportFilename = buildStandardExportFilename(r, usedFilenames);

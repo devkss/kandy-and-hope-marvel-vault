@@ -444,6 +444,7 @@ export async function commitImportBatch({
   blobConcurrency = DEFAULT_BLOB_CONCURRENCY,
   retryBaseMs = DEFAULT_RETRY_BASE_MS,
   onProgress = null,
+  onChunkCommitted = null,
   baseCards = null,
   ownedCardIds = null
 } = {}) {
@@ -514,21 +515,20 @@ export async function commitImportBatch({
   let updatedStatusOverrides = null;
   let updatedManifest = null;
 
-  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
-    const chunk = chunks[chunkIndex];
+  try {
+    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+      const chunk = chunks[chunkIndex];
 
-    // 1. Collect unique image blobs for this chunk and upload with bounded concurrency.
-    const pendingByPath = new Map();
-    for (const rec of chunk) {
-      if (!blobShaCache.has(rec.fullPath) && !pendingByPath.has(rec.fullPath)) {
-        pendingByPath.set(rec.fullPath, rec.fullBase64);
+      // 1. Collect unique image blobs for this chunk and upload with bounded concurrency.
+      const pendingByPath = new Map();
+      for (const rec of chunk) {
+        if (!blobShaCache.has(rec.fullPath) && !pendingByPath.has(rec.fullPath)) {
+          pendingByPath.set(rec.fullPath, rec.fullBase64);
+        }
+        if (!blobShaCache.has(rec.thumbPath) && !pendingByPath.has(rec.thumbPath)) {
+          pendingByPath.set(rec.thumbPath, rec.thumbBase64);
+        }
       }
-      if (!blobShaCache.has(rec.thumbPath) && !pendingByPath.has(rec.thumbPath)) {
-        pendingByPath.set(rec.thumbPath, rec.thumbBase64);
-      }
-      uploadedImagePathSet.add(rec.fullPath);
-      uploadedImagePathSet.add(rec.thumbPath);
-    }
 
     const uploadItems = [...pendingByPath.entries()].map(([repoPath, base64]) => ({ repoPath, base64 }));
     let uploadedCount = 0;
@@ -739,14 +739,18 @@ export async function commitImportBatch({
         throw new Error(`Failed to update branch ref heads/${branch}: ${await readErrorMessage(patchRes)}`);
       }
 
+      for (const repoPath of chunkImagePaths) {
+        uploadedImagePathSet.add(repoPath);
+      }
       updatedCustomStore = merged.customStore;
       updatedStatusOverrides = merged.statusOverrides;
       updatedManifest = merged.manifest;
-      commits.push({
+      const commitEntry = {
         sha: commitData.sha,
         message: commitMessage,
         cardCount: chunk.length
-      });
+      };
+      commits.push(commitEntry);
       emit({
         phase: 'chunk-committed',
         chunkIndex,
@@ -754,6 +758,18 @@ export async function commitImportBatch({
         commitSha: commitData.sha,
         cardCount: chunk.length
       });
+      if (typeof onChunkCommitted === 'function') {
+        await onChunkCommitted({
+          chunkIndex,
+          totalChunks: chunks.length,
+          chunkRecords: chunk,
+          commit: commitEntry,
+          updatedCustomStore,
+          updatedStatusOverrides,
+          updatedManifest,
+          uploadedImagePaths: [...chunkImagePaths]
+        });
+      }
       committed = true;
       break;
     }
@@ -761,6 +777,18 @@ export async function commitImportBatch({
     if (!committed) {
       throw new Error(`Failed to commit batch chunk ${chunkIndex + 1}/${chunks.length}.`);
     }
+    }
+  } catch (err) {
+    if (commits.length >= 1 && err && typeof err === 'object' && !err.partialResult) {
+      err.partialResult = {
+        commits: [...commits],
+        updatedCustomStore,
+        updatedStatusOverrides,
+        updatedManifest,
+        uploadedImagePaths: [...uploadedImagePathSet]
+      };
+    }
+    throw err;
   }
 
   const uploadedImagePaths = [...uploadedImagePathSet];

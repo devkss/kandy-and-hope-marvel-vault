@@ -71,8 +71,11 @@ let cancelRequested = false;
 let activeQueueTab = 'review';
 let activeReviewItemId = null;
 let cropEditor = null;
+let editorRotatedCanvas = null;
 let reprocessTimer = null;
-let reprocessSeq = 0;
+let reviewRenderSeq = 0;
+let tabSwitchSeq = 0;
+let isTransitioningReview = false;
 let batchSeq = 0;
 let itemCounter = 0;
 
@@ -130,6 +133,62 @@ async function blobToBase64(blob) {
   return btoa(binary);
 }
 
+function releaseCanvas(c) {
+  if (c) {
+    c.width = 0;
+    c.height = 0;
+  }
+}
+
+function releaseProcCanvases(proc) {
+  if (!proc) return;
+  if (proc.fullCanvas) {
+    releaseCanvas(proc.fullCanvas);
+    proc.fullCanvas = null;
+  }
+  if (proc.thumbCanvas) {
+    releaseCanvas(proc.thumbCanvas);
+    proc.thumbCanvas = null;
+  }
+}
+
+function releaseItemSourceCanvas(item) {
+  if (!item || !item.sourceCanvas) return;
+  if (editorRotatedCanvas === item.sourceCanvas) {
+    editorRotatedCanvas = null;
+  }
+  releaseCanvas(item.sourceCanvas);
+  item.sourceCanvas = null;
+}
+
+function releaseAllNonActiveSourceCanvases(keepUid = null) {
+  for (const it of items) {
+    if (it.uid !== keepUid && it.sourceCanvas) {
+      releaseItemSourceCanvas(it);
+    }
+  }
+}
+
+async function ensureItemSourceCanvas(item) {
+  if (!item) return false;
+  if (item.sourceCanvas) return true;
+  if (!item.file) return false;
+  const prep = await preparePreviewForIdentify(item.file, 1280);
+  item.sourceCanvas = prep.sourceCanvas;
+  return true;
+}
+
+function seedCommittedExportFilenames() {
+  const used = new Set();
+  for (const it of items) {
+    const name = it?.committedMeta?.exportFilename;
+    if (typeof name === 'string' && name.trim()) {
+      used.add(name.trim().toLowerCase());
+    }
+  }
+  return used;
+}
+
 function revokeItemPreviewUrl(item) {
   if (item?.previewObjectUrl) {
     try { URL.revokeObjectURL(item.previewObjectUrl); } catch (_) {}
@@ -146,11 +205,17 @@ function destroyCropEditor() {
     try { cropEditor.destroy(); } catch (_) {}
     cropEditor = null;
   }
+  if (editorRotatedCanvas) {
+    releaseCanvas(editorRotatedCanvas);
+    editorRotatedCanvas = null;
+  }
 }
 
 function clearAllItems() {
   destroyCropEditor();
   for (const item of items) {
+    releaseItemSourceCanvas(item);
+    releaseProcCanvases(item.proc);
     revokeItemPreviewUrl(item);
   }
   items = [];
@@ -595,7 +660,16 @@ function updateCountsAndButtons() {
   }
 }
 
-function switchQueueTab(tab) {
+async function switchQueueTab(tab) {
+  const switchSeq = ++tabSwitchSeq;
+  if (activeQueueTab === 'review' && tab !== 'review') {
+    const current = getActiveReviewItem().item;
+    if (current?.cropDirty) {
+      await flushPendingCropReprocess(current, { releaseAfter: false });
+      if (switchSeq !== tabSwitchSeq) return;
+    }
+  }
+  if (switchSeq !== tabSwitchSeq) return;
   activeQueueTab = tab;
   const map = {
     review: [el['import-tab-review'], el['import-pane-review']],
@@ -614,6 +688,7 @@ function switchQueueTab(tab) {
     renderReviewPane();
   } else {
     destroyCropEditor();
+    releaseAllNonActiveSourceCanvases(null);
     if (tab === 'ready') renderReadyPane();
     if (tab === 'skipped') renderSkippedPane();
   }
@@ -706,8 +781,6 @@ function renderLoupesAndPreview(item) {
   if (el['import-warped-preview']) {
     if (item.previewObjectUrl) {
       el['import-warped-preview'].src = item.previewObjectUrl;
-    } else if (item.proc?.thumbCanvas) {
-      el['import-warped-preview'].src = item.proc.thumbCanvas.toDataURL('image/png');
     } else {
       el['import-warped-preview'].removeAttribute('src');
     }
@@ -733,9 +806,30 @@ function renderLoupesAndPreview(item) {
 
 function mountEditorForItem(item) {
   destroyCropEditor();
-  if (!item || !item.sourceCanvas || !el['import-crop-canvas']) return;
+  if (!item || !el['import-crop-canvas']) return;
+  if (!item.sourceCanvas) {
+    if (!item.file) return;
+    const seq = reviewRenderSeq;
+    void (async () => {
+      try {
+        releaseAllNonActiveSourceCanvases(item.uid);
+        const ok = await ensureItemSourceCanvas(item);
+        if (!ok) return;
+        if (seq !== reviewRenderSeq || activeQueueTab !== 'review' || activeReviewItemId !== item.uid) {
+          releaseItemSourceCanvas(item);
+          return;
+        }
+        mountEditorForItem(item);
+      } catch (err) {
+        setCommitStatus(`Could not open ${item.sourceFilename}: ${err.message}`, 'err');
+      }
+    })();
+    return;
+  }
 
+  releaseAllNonActiveSourceCanvases(item.uid);
   const rotCanvas = rotateCanvasCWLocal(item.sourceCanvas, item.rotationDeg || 0);
+  editorRotatedCanvas = rotCanvas !== item.sourceCanvas ? rotCanvas : null;
   const initialQuad = item.customQuadPx || item.proc?.quadPx || [
     [0, 0],
     [rotCanvas.width, 0],
@@ -751,6 +845,8 @@ function mountEditorForItem(item) {
     onQuadChange: (nextQuad) => {
       item.customQuadPx = nextQuad;
       item.useFullImage = false;
+      item.cropDirty = true;
+      item._cropEditRev = (item._cropEditRev || 0) + 1;
       if (el['import-full-img-chk']) el['import-full-img-chk'].checked = false;
       scheduleReprocess(item);
     }
@@ -782,41 +878,98 @@ function scheduleReprocess(item) {
   }, REPROCESS_DEBOUNCE_MS);
 }
 
-async function reprocessItemImage(item, { resetCropQuad = false } = {}) {
-  if (!item || !item.sourceCanvas) return;
-  const seq = ++reprocessSeq;
-  try {
-    const proc = await processCardImage({
-      sourceCanvas: item.sourceCanvas,
-      aiResult: {
-        ...(item.aiResult || {}),
-        orientation: item.orientation || item.aiResult?.orientation || 'portrait'
-      },
-      options: {
-        customQuadPx: item.useFullImage ? null : item.customQuadPx,
-        rotationOverride: item.rotationDeg || 0,
-        useFullImage: Boolean(item.useFullImage),
-        enhance: item.enhance !== false,
-        boostSerial: item.boostSerial !== false
-      }
-    });
-    if (seq !== reprocessSeq) return;
-    item.proc = proc;
-    revokeItemPreviewUrl(item);
-    if (proc.thumbBlob) {
-      item.previewObjectUrl = URL.createObjectURL(proc.thumbBlob);
-    }
-    if (resetCropQuad && cropEditor) {
-      cropEditor.setQuad(proc.quadPx);
-    }
-    if (activeQueueTab === 'review' && activeReviewItemId === item.uid) {
-      renderLoupesAndPreview(item);
-      renderValidationBox(item);
-    }
-    updateCountsAndButtons();
-  } catch (err) {
-    setCommitStatus(`Crop preview failed for ${item.sourceFilename}: ${err.message}`, 'err');
+async function flushPendingCropReprocess(item, { releaseAfter = false, ensureBlobs = false } = {}) {
+  if (reprocessTimer) {
+    clearTimeout(reprocessTimer);
+    reprocessTimer = null;
   }
+  if (!item) return true;
+
+  if (item._activeReprocessPromise) {
+    await item._activeReprocessPromise;
+  }
+
+  const needsReprocess = () => Boolean(
+    item.cropDirty || (ensureBlobs && (!item.proc || !item.proc.fullBlob || !item.proc.thumbBlob))
+  );
+
+  let ok = true;
+  let attempts = 0;
+  while (needsReprocess() && attempts < 5) {
+    attempts++;
+    const revBefore = item._cropEditRev || 0;
+    const hadBlobs = Boolean(item.proc?.fullBlob && item.proc?.thumbBlob);
+    ok = await reprocessItemImage(item);
+    if (!ok) break;
+    if ((item._cropEditRev || 0) === revBefore && item.cropDirty) break;
+    if (ensureBlobs && !item.cropDirty && (!item.proc?.fullBlob || !item.proc?.thumbBlob) && !hadBlobs) break;
+  }
+
+  if (releaseAfter && !(activeQueueTab === 'review' && activeReviewItemId === item.uid)) {
+    releaseItemSourceCanvas(item);
+  }
+  return ok && !needsReprocess();
+}
+
+function reprocessItemImage(item, { resetCropQuad = false } = {}) {
+  if (!item || (!item.sourceCanvas && !item.file)) return Promise.resolve(false);
+  const seq = (item._reprocessSeq = (item._reprocessSeq || 0) + 1);
+  const startEditRev = item._cropEditRev || 0;
+
+  const task = (async () => {
+    const hadSource = Boolean(item.sourceCanvas);
+    try {
+      const hasSource = await ensureItemSourceCanvas(item);
+      if (!hasSource || !item.sourceCanvas) return false;
+      const proc = await processCardImage({
+        sourceCanvas: item.sourceCanvas,
+        aiResult: {
+          ...(item.aiResult || {}),
+          orientation: item.orientation || item.aiResult?.orientation || 'portrait'
+        },
+        options: {
+          customQuadPx: item.useFullImage ? null : item.customQuadPx,
+          rotationOverride: item.rotationDeg || 0,
+          useFullImage: Boolean(item.useFullImage),
+          enhance: item.enhance !== false,
+          boostSerial: item.boostSerial !== false
+        }
+      });
+      releaseProcCanvases(proc);
+      if (seq !== item._reprocessSeq) return false;
+      releaseProcCanvases(item.proc);
+      item.proc = proc;
+      if ((item._cropEditRev || 0) === startEditRev) {
+        item.cropDirty = false;
+      }
+      revokeItemPreviewUrl(item);
+      if (proc.thumbBlob) {
+        item.previewObjectUrl = URL.createObjectURL(proc.thumbBlob);
+      }
+      if (resetCropQuad && cropEditor && activeQueueTab === 'review' && activeReviewItemId === item.uid) {
+        cropEditor.setQuad(proc.quadPx);
+      }
+      if (activeQueueTab === 'review' && activeReviewItemId === item.uid) {
+        renderLoupesAndPreview(item);
+        renderValidationBox(item);
+      }
+      updateCountsAndButtons();
+      return true;
+    } catch (err) {
+      setCommitStatus(`Crop preview failed for ${item.sourceFilename}: ${err.message}`, 'err');
+      return false;
+    } finally {
+      if (!hadSource && !(activeQueueTab === 'review' && activeReviewItemId === item.uid) && !item.cropDirty) {
+        releaseItemSourceCanvas(item);
+      }
+      if (item._activeReprocessPromise === task) {
+        item._activeReprocessPromise = null;
+      }
+    }
+  })();
+
+  item._activeReprocessPromise = task;
+  return task;
 }
 
 function populateExistingMatchPanel(item) {
@@ -914,13 +1067,17 @@ function syncActionSelectOptions(item) {
 }
 
 function renderReviewPane() {
+  const seq = ++reviewRenderSeq;
+  void seq;
   const { item, index, list } = getActiveReviewItem();
   if (!item) {
     destroyCropEditor();
+    releaseAllNonActiveSourceCanvases(null);
     if (el['import-review-empty']) el['import-review-empty'].hidden = false;
     if (el['import-split-editor']) el['import-split-editor'].hidden = true;
     return;
   }
+  releaseAllNonActiveSourceCanvases(item.uid);
   if (el['import-review-empty']) el['import-review-empty'].hidden = true;
   if (el['import-split-editor']) el['import-split-editor'].hidden = false;
 
@@ -1024,7 +1181,7 @@ function renderReadyPane() {
       if (!target) return;
       target.bucket = 'review';
       activeReviewItemId = target.uid;
-      switchQueueTab('review');
+      void switchQueueTab('review');
       updateCountsAndButtons();
     });
   });
@@ -1091,6 +1248,7 @@ async function promoteSkippedItemToReview(uid, forReplacePhoto) {
 
   // Clear any pending drag-debounce timer before awaiting reprocessItemImage
   destroyCropEditor();
+  releaseAllNonActiveSourceCanvases(item.uid);
 
   const realMatch = isRealVaultCard(item.matchedCard) ? item.matchedCard : null;
 
@@ -1144,61 +1302,100 @@ async function promoteSkippedItemToReview(uid, forReplacePhoto) {
   }
   item.bucket = 'review';
   activeReviewItemId = item.uid;
-  switchQueueTab('review');
+  await switchQueueTab('review');
   updateCountsAndButtons();
 }
 
-function advanceReview(offset = 1) {
-  const reviewItems = getBucketItems('review');
-  if (!reviewItems.length) {
-    activeReviewItemId = null;
-    if (getBucketItems('ready').length > 0) {
-      switchQueueTab('ready');
-    } else {
-      renderReviewPane();
+async function advanceReview(offset = 1) {
+  if (isTransitioningReview) return;
+  isTransitioningReview = true;
+  try {
+    const current = getActiveReviewItem().item;
+    if (current?.cropDirty) {
+      await flushPendingCropReprocess(current, { releaseAfter: false });
     }
-    updateCountsAndButtons();
-    return;
-  }
-  const currentIdx = reviewItems.findIndex((it) => it.uid === activeReviewItemId);
-  const nextIdx = Math.max(0, Math.min(reviewItems.length - 1, currentIdx + offset));
-  activeReviewItemId = reviewItems[nextIdx].uid;
-  renderReviewPane();
-}
-
-function approveCurrentReviewItem() {
-  const { item, index, list } = getActiveReviewItem();
-  if (!item) return;
-
-  const nextCandidate = list[index + 1] || list[index - 1] || null;
-  if (SKIP_ACTIONS.has(item.action)) {
-    item.bucket = 'skipped';
-    item.skipReason = item.skipReason || 'Skipped by owner during review';
-  } else {
-    const check = validateStudioItem(item);
-    if (check.errors.length > 0) {
-      renderValidationBox(item);
-      getBridge()?.showToast?.('Fix highlighted validation errors before approving.');
+    const reviewItems = getBucketItems('review');
+    if (!reviewItems.length) {
+      activeReviewItemId = null;
+      if (getBucketItems('ready').length > 0) {
+        await switchQueueTab('ready');
+      } else {
+        renderReviewPane();
+      }
+      updateCountsAndButtons();
       return;
     }
-    item.bucket = 'ready';
-  }
-  activeReviewItemId = nextCandidate ? nextCandidate.uid : null;
-  renderAllQueue();
-  if (!nextCandidate && getBucketItems('ready').length > 0) {
-    switchQueueTab('ready');
+    const currentIdx = reviewItems.findIndex((it) => it.uid === activeReviewItemId);
+    const nextIdx = Math.max(0, Math.min(reviewItems.length - 1, currentIdx + offset));
+    activeReviewItemId = reviewItems[nextIdx].uid;
+    renderReviewPane();
+  } finally {
+    isTransitioningReview = false;
   }
 }
 
-function skipCurrentReviewItem() {
-  const { item, index, list } = getActiveReviewItem();
-  if (!item) return;
-  const nextCandidate = list[index + 1] || list[index - 1] || null;
-  item.action = SKIP_ACTIONS.has(item.originalSkipAction) ? item.originalSkipAction : 'skip-user';
-  item.skipReason = item.skipReason || 'Skipped by owner during review';
-  item.bucket = 'skipped';
-  activeReviewItemId = nextCandidate ? nextCandidate.uid : null;
-  renderAllQueue();
+async function approveCurrentReviewItem() {
+  if (isTransitioningReview) return;
+  isTransitioningReview = true;
+  try {
+    const { item, index, list } = getActiveReviewItem();
+    if (!item) return;
+
+    if (item.cropDirty) {
+      const flushed = await flushPendingCropReprocess(item);
+      if (!flushed && !SKIP_ACTIONS.has(item.action)) {
+        renderValidationBox(item);
+        getBridge()?.showToast?.('Could not finish manual crop — try again before approving.');
+        return;
+      }
+    }
+
+    const nextCandidate = list[index + 1] || list[index - 1] || null;
+    if (SKIP_ACTIONS.has(item.action)) {
+      item.bucket = 'skipped';
+      item.skipReason = item.skipReason || 'Skipped by owner during review';
+    } else {
+      const check = validateStudioItem(item);
+      if (check.errors.length > 0) {
+        renderValidationBox(item);
+        getBridge()?.showToast?.('Fix highlighted validation errors before approving.');
+        return;
+      }
+      item.bucket = 'ready';
+    }
+    activeReviewItemId = nextCandidate ? nextCandidate.uid : null;
+    renderAllQueue();
+    if (!nextCandidate && getBucketItems('ready').length > 0) {
+      await switchQueueTab('ready');
+    } else if (!nextCandidate) {
+      releaseAllNonActiveSourceCanvases(null);
+    }
+  } finally {
+    isTransitioningReview = false;
+  }
+}
+
+async function skipCurrentReviewItem() {
+  if (isTransitioningReview) return;
+  isTransitioningReview = true;
+  try {
+    const { item, index, list } = getActiveReviewItem();
+    if (!item) return;
+    if (item.cropDirty) {
+      await flushPendingCropReprocess(item);
+    }
+    const nextCandidate = list[index + 1] || list[index - 1] || null;
+    item.action = SKIP_ACTIONS.has(item.originalSkipAction) ? item.originalSkipAction : 'skip-user';
+    item.skipReason = item.skipReason || 'Skipped by owner during review';
+    item.bucket = 'skipped';
+    activeReviewItemId = nextCandidate ? nextCandidate.uid : null;
+    renderAllQueue();
+    if (!nextCandidate) {
+      releaseAllNonActiveSourceCanvases(null);
+    }
+  } finally {
+    isTransitioningReview = false;
+  }
 }
 
 async function callIdentifyApiWithRetry({ previewBase64, mimeType, sourceFilename, folderHint, forceSet, token }) {
@@ -1431,8 +1628,12 @@ async function runBatchPipeline(selectedFiles) {
             aiResult,
             options: { enhance: true, boostSerial: true }
           });
+          releaseProcCanvases(proc);
         } catch (err) {
           apiError = apiError || `Crop/enhance failed: ${err.message}`;
+        } finally {
+          releaseCanvas(sourceCanvas);
+          sourceCanvas = null;
         }
       }
 
@@ -1513,7 +1714,8 @@ async function runBatchPipeline(selectedFiles) {
         sourceFilename: file.name,
         sourceSha256: sha256,
         layer0Skipped: false,
-        sourceCanvas,
+        sourceCanvas: null,
+        cropDirty: false,
         aiResult,
         apiError,
         proc,
@@ -1593,11 +1795,11 @@ async function runBatchPipeline(selectedFiles) {
   const readyCount = getBucketItems('ready').length;
   if (reviewCount > 0) {
     activeReviewItemId = getBucketItems('review')[0].uid;
-    switchQueueTab('review');
+    await switchQueueTab('review');
   } else if (readyCount > 0) {
-    switchQueueTab('ready');
+    await switchQueueTab('ready');
   } else {
-    switchQueueTab('skipped');
+    await switchQueueTab('skipped');
   }
   updateCountsAndButtons();
 }
@@ -1644,13 +1846,17 @@ function buildCustomCardObject(item, now, idx) {
   if (orientation === 'landscape') tags.push('Horizontal');
 
   const folder = disp.folder || 'display-3-chrome-hits';
+  const cachedDraft = item.draftCardObj || null;
+  const cachedId = item.pendingCardId || cachedDraft?.id || '';
+  const cachedBaseFilename = item.pendingBaseFilename || cachedDraft?.baseFilename || '';
   const rand = Math.random().toString(36).slice(2, 6);
   const uniqueSuffix = `${now.toString(36).slice(-4)}${idx.toString(36)}${rand.slice(0, 2)}`;
-  const baseFilename = `custom_d${displayId}_${slugifyStr(cardNum)}_${slugifyStr(character)}_${slugifyStr(parallel).slice(0, 28)}_${slugifyStr(serial)}_${uniqueSuffix}`;
+  const baseFilename = cachedBaseFilename || `custom_d${displayId}_${slugifyStr(cardNum)}_${slugifyStr(character)}_${slugifyStr(parallel).slice(0, 28)}_${slugifyStr(serial)}_${uniqueSuffix}`;
+  const cardId = cachedId || `custom-${displayId}-${uniqueSuffix}-${rand}`;
   const fullExt = item.proc?.fullExt === 'jpg' ? 'jpg' : 'webp';
 
-  return {
-    id: `custom-${displayId}-${uniqueSuffix}-${rand}`,
+  const cardObj = {
+    id: cardId,
     display: displayId,
     row: 98,
     col: 1,
@@ -1682,10 +1888,21 @@ function buildCustomCardObject(item, now, idx) {
     grade: null,
     updatedAt: now
   };
+  item.pendingCardId = cardObj.id;
+  item.pendingBaseFilename = cardObj.baseFilename;
+  item.draftCardObj = cardObj;
+  return cardObj;
 }
 
 function buildManifestRecords(overrideExportMeta = new Map()) {
-  const usedFilenames = new Set();
+  const usedFilenames = seedCommittedExportFilenames();
+  if (overrideExportMeta && typeof overrideExportMeta.values === 'function') {
+    for (const metaVal of overrideExportMeta.values()) {
+      if (typeof metaVal?.exportFilename === 'string' && metaVal.exportFilename.trim()) {
+        usedFilenames.add(metaVal.exportFilename.trim().toLowerCase());
+      }
+    }
+  }
   return items.map((it) => {
     const disp = displaysById.get(Number(it.displayId || it.matchedCard?.display));
     const isCommitted = it.bucket === 'ready' && APPROVED_ACTIONS.has(it.action);
@@ -1770,13 +1987,6 @@ async function handleCommitBatch() {
   const approved = getApprovedItems();
   if (!approved.length) return;
 
-  for (const it of approved) {
-    if (validateStudioItem(it).errors.length > 0) {
-      setCommitStatus('Fix validation errors on approved cards before committing.', 'err');
-      return;
-    }
-  }
-
   const ghCfg = bridge.getGitHubConfig();
   if (!ghCfg?.token) {
     setCommitStatus('GitHub token missing — reconnect in GitHub Sync.', 'err');
@@ -1787,14 +1997,39 @@ async function handleCommitBatch() {
   updateCountsAndButtons();
   if (el['import-post-commit-banner']) el['import-post-commit-banner'].hidden = true;
 
+  const committedInRun = [];
+  let newlyImportedInRun = 0;
+  let highestCommittedChunk = 0;
+
   try {
+    const flushTargets = approved.filter((it) => it.cropDirty || !it.proc || !it.proc.fullBlob || !it.proc.thumbBlob);
+    if (flushTargets.length > 0) {
+      setCommitStatus(`Finalizing ${flushTargets.length} cropped image${flushTargets.length === 1 ? '' : 's'}...`, '');
+      for (const it of flushTargets) {
+        const isCurrentOpen = activeQueueTab === 'review' && activeReviewItemId === it.uid;
+        await flushPendingCropReprocess(it, { releaseAfter: !isCurrentOpen, ensureBlobs: true });
+      }
+    }
+
+    for (const it of approved) {
+      if (validateStudioItem(it).errors.length > 0) {
+        setCommitStatus('Fix validation errors on approved cards before committing.', 'err');
+        return;
+      }
+    }
+
     setCommitStatus('Encoding WebP images...', '');
     const now = Date.now();
     const commitRecords = [];
-    const sessionBlobs = new Map();
+    const entryQueueByKey = new Map();
     const exportMetaByUid = new Map();
-    const usedFilenames = new Set();
-    let newlyImportedCount = 0;
+    const usedFilenames = seedCommittedExportFilenames();
+
+    const makeCommitKey = (rec) => (
+      rec.action === 'add-custom'
+        ? `add-custom:${rec.cardObj.id}`
+        : `${rec.action}:${rec.targetCardId}:${rec.folder}/${rec.baseFilename}`
+    );
 
     for (let i = 0; i < approved.length; i++) {
       const it = approved[i];
@@ -1821,7 +2056,6 @@ async function handleCommitBatch() {
           sourceSha256: it.sourceSha256 || '',
           cropDHash: it.proc.dHash || ''
         };
-        newlyImportedCount++;
       } else {
         const target = it.matchedCard;
         vaultId = target.id;
@@ -1845,25 +2079,27 @@ async function handleCommitBatch() {
           sourceSha256: it.sourceSha256 || '',
           cropDHash: it.proc.dHash || ''
         };
-        if (it.action === 'fill-slot') newlyImportedCount++;
       }
 
-      commitRecords.push(commitRec);
-      sessionBlobs.set(vaultId, it.proc.fullBlob);
-      exportMetaByUid.set(it.uid, {
+      const meta = {
         vaultId,
         exportFilename,
         folder: commitRec.folder,
         fullPath: `assets/cards/${commitRec.folder}/${commitRec.baseFilename}.${fullExt}`,
         thumbPath: `assets/thumbs/${commitRec.folder}/${commitRec.baseFilename}.webp`,
         subset: commitRec.cardObj?.subset
-      });
+      };
+      commitRecords.push(commitRec);
+      exportMetaByUid.set(it.uid, meta);
+      const key = makeCommitKey(commitRec);
+      if (!entryQueueByKey.has(key)) entryQueueByKey.set(key, []);
+      entryQueueByKey.get(key).push({ item: it, meta, fullBlob: it.proc.fullBlob });
     }
 
-    // Wrap commitImportBatch + applyCommittedBatch inside bridge.withRepoCommitLock
+    // Wrap commitImportBatch + per-chunk applyCommittedBatch inside bridge.withRepoCommitLock
     // so concurrent edits can never slip between commit completion and ghKnownShas clearing.
     const commitResult = await bridge.withRepoCommitLock(async () => {
-      const res = await commitImportBatch({
+      return commitImportBatch({
         ghConfig: ghCfg,
         approvedRecords: commitRecords,
         baseCards: catalog.baseCards,
@@ -1880,27 +2116,39 @@ async function handleCommitBatch() {
           } else if (evt.phase === 'retrying-rebase') {
             setCommitStatus(`Retrying fast-forward rebase (attempt ${evt.attempt})...`, '');
           }
+        },
+        onChunkCommitted: async ({ chunkIndex, chunkRecords, updatedCustomStore, updatedStatusOverrides, updatedManifest, uploadedImagePaths }) => {
+          const chunkSessionBlobs = new Map();
+          for (const rec of chunkRecords) {
+            const key = makeCommitKey(rec);
+            const bucket = entryQueueByKey.get(key);
+            const matched = bucket && bucket.length ? bucket.shift() : null;
+            if (!matched) continue;
+            const { item: it, meta, fullBlob } = matched;
+            it.committedVaultId = meta.vaultId;
+            it.committedMeta = meta;
+            it.committed = true;
+            committedInRun.push(it);
+            if (it.action === 'add-custom' || it.action === 'fill-slot') {
+              newlyImportedInRun++;
+            }
+            if (fullBlob) {
+              chunkSessionBlobs.set(meta.vaultId, fullBlob);
+            }
+          }
+          highestCommittedChunk = Math.max(highestCommittedChunk, chunkIndex + 1);
+          if (updatedManifest) {
+            importManifest = updatedManifest;
+          }
+          await bridge.applyCommittedBatch({
+            updatedCustomStore,
+            updatedStatusOverrides,
+            uploadedImagePaths,
+            sessionBlobs: chunkSessionBlobs
+          });
         }
       });
-
-      await bridge.applyCommittedBatch({
-        updatedCustomStore: res.updatedCustomStore,
-        updatedStatusOverrides: res.updatedStatusOverrides,
-        uploadedImagePaths: res.uploadedImagePaths,
-        sessionBlobs
-      });
-
-      return res;
     });
-
-    for (const it of approved) {
-      const meta = exportMetaByUid.get(it.uid);
-      if (meta) {
-        it.committedVaultId = meta.vaultId;
-        it.committedMeta = meta;
-      }
-      it.committed = true;
-    }
 
     if (commitResult.updatedManifest) {
       importManifest = commitResult.updatedManifest;
@@ -1928,28 +2176,44 @@ async function handleCommitBatch() {
     }
 
     const commitCount = commitResult.commits.length;
-    setCommitStatus(`✅ Committed ${approved.length} card${approved.length === 1 ? '' : 's'} in ${commitCount} atomic commit${commitCount === 1 ? '' : 's'}!${localNote}`, 'ok');
+    setCommitStatus(`✅ Committed ${committedInRun.length} card${committedInRun.length === 1 ? '' : 's'} in ${commitCount} atomic commit${commitCount === 1 ? '' : 's'}!${localNote}`, 'ok');
     updateDriftBanner();
 
     if (el['import-post-commit-banner'] && el['import-post-commit-text']) {
       el['import-post-commit-banner'].hidden = false;
-      el['import-post-commit-text'].textContent = `Done! ${approved.length} approved card${approved.length === 1 ? '' : 's'} are now live in your Vault.`;
+      el['import-post-commit-text'].textContent = `Done! ${committedInRun.length} approved card${committedInRun.length === 1 ? '' : 's'} are now live in your Vault.`;
       const priceBtn = el['import-price-new-btn'];
       if (priceBtn) {
-        if (newlyImportedCount > 0) {
+        if (newlyImportedInRun > 0) {
           priceBtn.hidden = false;
           priceBtn.disabled = false;
-          priceBtn.textContent = `⚡ Price ${newlyImportedCount} Newly Imported Card${newlyImportedCount === 1 ? '' : 's'}`;
+          priceBtn.textContent = `⚡ Price ${newlyImportedInRun} Newly Imported Card${newlyImportedInRun === 1 ? '' : 's'}`;
         } else {
           priceBtn.hidden = true;
         }
       }
     }
   } catch (err) {
-    setCommitStatus(`❌ Commit failed: ${err.message}`, 'err');
+    if (committedInRun.length > 0) {
+      updateDriftBanner();
+      const committedLabel = highestCommittedChunk > 1
+        ? `chunks 1-${highestCommittedChunk}`
+        : `chunk ${highestCommittedChunk}`;
+      const failedChunkNum = highestCommittedChunk + 1;
+      setCommitStatus(
+        `⚠️ Committed ${committedInRun.length} card${committedInRun.length === 1 ? '' : 's'} (${committedLabel}), failed on chunk ${failedChunkNum}: ${err.message} — remaining cards stay ready to retry safely`,
+        'err'
+      );
+    } else {
+      setCommitStatus(`❌ Commit failed: ${err.message}`, 'err');
+    }
   } finally {
     isCommitting = false;
-    updateCountsAndButtons();
+    if (activeQueueTab === 'ready') {
+      renderAllQueue();
+    } else {
+      updateCountsAndButtons();
+    }
   }
 }
 
@@ -2058,6 +2322,12 @@ function bindFieldEditListeners() {
     if (LANDSCAPE_DISPLAYS.has(item.displayId) && item.orientation !== 'landscape') {
       item.orientation = 'landscape';
       if (el['import-ed-orientation']) el['import-ed-orientation'].value = 'landscape';
+      if (reprocessTimer) {
+        clearTimeout(reprocessTimer);
+        reprocessTimer = null;
+      }
+      item._cropEditRev = (item._cropEditRev || 0) + 1;
+      item.cropDirty = true;
       void reprocessItemImage(item);
     }
     refreshCharacterDatalist(item.setName, item.displayId);
@@ -2123,6 +2393,12 @@ function bindFieldEditListeners() {
     if (!item) return;
     item.orientation = el['import-ed-orientation'].value === 'landscape' ? 'landscape' : 'portrait';
     item.customQuadPx = null;
+    if (reprocessTimer) {
+      clearTimeout(reprocessTimer);
+      reprocessTimer = null;
+    }
+    item._cropEditRev = (item._cropEditRev || 0) + 1;
+    item.cropDirty = true;
     void reprocessItemImage(item, { resetCropQuad: true });
   });
 
@@ -2133,6 +2409,12 @@ function bindFieldEditListeners() {
     item.customQuadPx = null;
     item.useFullImage = false;
     if (el['import-full-img-chk']) el['import-full-img-chk'].checked = false;
+    if (reprocessTimer) {
+      clearTimeout(reprocessTimer);
+      reprocessTimer = null;
+    }
+    item._cropEditRev = (item._cropEditRev || 0) + 1;
+    item.cropDirty = true;
     void (async () => {
       await reprocessItemImage(item);
       if (activeQueueTab === 'review' && activeReviewItemId === item.uid) {
@@ -2147,6 +2429,12 @@ function bindFieldEditListeners() {
     item.customQuadPx = null;
     item.useFullImage = false;
     if (el['import-full-img-chk']) el['import-full-img-chk'].checked = false;
+    if (reprocessTimer) {
+      clearTimeout(reprocessTimer);
+      reprocessTimer = null;
+    }
+    item._cropEditRev = (item._cropEditRev || 0) + 1;
+    item.cropDirty = true;
     void reprocessItemImage(item, { resetCropQuad: true });
   });
 
@@ -2154,6 +2442,12 @@ function bindFieldEditListeners() {
     const item = getCurrent();
     if (!item) return;
     item.useFullImage = Boolean(el['import-full-img-chk'].checked);
+    if (reprocessTimer) {
+      clearTimeout(reprocessTimer);
+      reprocessTimer = null;
+    }
+    item._cropEditRev = (item._cropEditRev || 0) + 1;
+    item.cropDirty = true;
     void reprocessItemImage(item, { resetCropQuad: true });
   });
 
@@ -2161,6 +2455,12 @@ function bindFieldEditListeners() {
     const item = getCurrent();
     if (!item) return;
     item.enhance = Boolean(el['import-enhance-chk'].checked);
+    if (reprocessTimer) {
+      clearTimeout(reprocessTimer);
+      reprocessTimer = null;
+    }
+    item._cropEditRev = (item._cropEditRev || 0) + 1;
+    item.cropDirty = true;
     void reprocessItemImage(item);
   });
 
@@ -2168,6 +2468,12 @@ function bindFieldEditListeners() {
     const item = getCurrent();
     if (!item) return;
     item.boostSerial = Boolean(el['import-boost-serial-chk'].checked);
+    if (reprocessTimer) {
+      clearTimeout(reprocessTimer);
+      reprocessTimer = null;
+    }
+    item._cropEditRev = (item._cropEditRev || 0) + 1;
+    item.cropDirty = true;
     void reprocessItemImage(item);
   });
 }
@@ -2190,21 +2496,31 @@ function handleStudioKeydown(ev) {
   if (ev.key === 'Enter') {
     if (active && active.tagName === 'BUTTON' && active.id !== 'import-approve-btn') return;
     ev.preventDefault();
-    approveCurrentReviewItem();
+    void approveCurrentReviewItem();
   } else if (ev.key === 's' || ev.key === 'S') {
     ev.preventDefault();
-    skipCurrentReviewItem();
+    void skipCurrentReviewItem();
   } else if (ev.key === 'ArrowLeft') {
     ev.preventDefault();
-    advanceReview(-1);
+    void advanceReview(-1);
   } else if (ev.key === 'ArrowRight') {
     ev.preventDefault();
-    advanceReview(1);
+    void advanceReview(1);
   }
 }
 
 function closeImportStudio() {
+  const activeItem = activeQueueTab === 'review' ? getActiveReviewItem().item : null;
   destroyCropEditor();
+  for (const it of items) {
+    releaseProcCanvases(it.proc);
+  }
+  if (activeItem?.cropDirty) {
+    releaseAllNonActiveSourceCanvases(activeItem.uid);
+    void flushPendingCropReprocess(activeItem, { releaseAfter: true });
+  } else {
+    releaseAllNonActiveSourceCanvases(null);
+  }
   getBridge()?.closeModalDialog?.(modalEl);
 }
 
@@ -2285,14 +2601,14 @@ function bindListenersOnce() {
     }
   });
 
-  el['import-tab-review']?.addEventListener('click', () => switchQueueTab('review'));
-  el['import-tab-ready']?.addEventListener('click', () => switchQueueTab('ready'));
-  el['import-tab-skipped']?.addEventListener('click', () => switchQueueTab('skipped'));
+  el['import-tab-review']?.addEventListener('click', () => { void switchQueueTab('review'); });
+  el['import-tab-ready']?.addEventListener('click', () => { void switchQueueTab('ready'); });
+  el['import-tab-skipped']?.addEventListener('click', () => { void switchQueueTab('skipped'); });
 
-  el['import-prev-btn']?.addEventListener('click', () => advanceReview(-1));
-  el['import-next-btn']?.addEventListener('click', () => advanceReview(1));
-  el['import-skip-btn']?.addEventListener('click', skipCurrentReviewItem);
-  el['import-approve-btn']?.addEventListener('click', approveCurrentReviewItem);
+  el['import-prev-btn']?.addEventListener('click', () => { void advanceReview(-1); });
+  el['import-next-btn']?.addEventListener('click', () => { void advanceReview(1); });
+  el['import-skip-btn']?.addEventListener('click', () => { void skipCurrentReviewItem(); });
+  el['import-approve-btn']?.addEventListener('click', () => { void approveCurrentReviewItem(); });
 
   el['import-commit-btn']?.addEventListener('click', () => {
     void handleCommitBatch();

@@ -203,6 +203,15 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function sanitizeRetryAfterHeader(raw) {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const sec = Number(trimmed);
+  if (!Number.isFinite(sec) || sec <= 0) return null;
+  return String(Math.max(1, Math.min(60, Math.ceil(sec))));
+}
+
 function extractBearerToken(headerValue) {
   if (typeof headerValue !== 'string') return '';
   const match = /^Bearer\s+(\S+)$/i.exec(headerValue.trim());
@@ -475,8 +484,21 @@ export function createWorkerHandler({ fetchImpl = globalThis.fetch, nowFn = Date
       }
 
       if (!res.ok) {
+        const retryAfter = (res.status === 429 || res.status === 503)
+          ? sanitizeRetryAfterHeader(res.headers?.get?.('Retry-After'))
+          : null;
         await res.body?.cancel().catch(() => {});
         console.warn(JSON.stringify({ event: 'identify_card_error', stage: 'gemini_http', status: res.status, attempt }));
+        if (res.status === 429 || res.status === 503) {
+          return {
+            ok: false,
+            status: res.status,
+            error: res.status === 429
+              ? 'Gemini rate limit exceeded.'
+              : 'Gemini service temporarily unavailable.',
+            retryAfter
+          };
+        }
         return { ok: false, status: 502, error: 'Gemini identification failed.' };
       }
 
@@ -489,9 +511,14 @@ export function createWorkerHandler({ fetchImpl = globalThis.fetch, nowFn = Date
       }
 
       const rawText = payload?.candidates?.[0]?.content?.parts
-        ?.map((part) => (typeof part?.text === 'string' ? part.text : ''))
+        ?.filter((part) => part && part.thought !== true && typeof part.text === 'string')
+        .map((part) => part.text)
         .join('') || '';
-      const jsonText = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+      const jsonText = rawText
+        .trim()
+        .replace(/^```(?:json)?\s*/i, '')
+        .replace(/\s*```$/, '')
+        .trim();
 
       let parsed;
       try {
@@ -585,7 +612,8 @@ export function createWorkerHandler({ fetchImpl = globalThis.fetch, nowFn = Date
       });
 
       if (!result.ok) {
-        return jsonResponse({ error: result.error }, result.status);
+        const extraHeaders = result.retryAfter ? { 'Retry-After': result.retryAfter } : {};
+        return jsonResponse({ error: result.error }, result.status, extraHeaders);
       }
 
       console.info(JSON.stringify({

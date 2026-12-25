@@ -993,6 +993,8 @@ export async function preparePreviewForIdentify(file, maxDim = 1280) {
   ctx.drawImage(sourceCanvas, 0, 0, previewW, previewH);
 
   const { previewBase64, mimeType } = encodePreviewDataUrl(previewCanvas, 0.88);
+  previewCanvas.width = 0;
+  previewCanvas.height = 0;
   return { sourceCanvas, width, height, previewBase64, mimeType };
 }
 
@@ -1626,6 +1628,8 @@ export async function processCardImage({ sourceCanvas, aiResult = {}, options = 
     tCtx.imageSmoothingQuality = 'high';
     tCtx.drawImage(rotatedCanvas, 0, 0, dstW, dstH);
     unenhancedRgba = new Uint8ClampedArray(tCtx.getImageData(0, 0, dstW, dstH).data);
+    tmpCanvas.width = 0;
+    tmpCanvas.height = 0;
     engineUsed = cv ? 'opencv' : 'pure-js';
   } else if (cv) {
     try {
@@ -1677,6 +1681,13 @@ export async function processCardImage({ sourceCanvas, aiResult = {}, options = 
 
   const serialLoupeBeforeUrl = serialRectPx ? encodeLoupeDataUrl(beforeCanvas, serialRectPx, 3) : null;
   const serialLoupeAfterUrl = serialRectPx ? encodeLoupeDataUrl(fullCanvas, serialRectPx, 3) : null;
+
+  beforeCanvas.width = 0;
+  beforeCanvas.height = 0;
+  if (rotatedCanvas && rotatedCanvas !== sourceCanvas) {
+    rotatedCanvas.width = 0;
+    rotatedCanvas.height = 0;
+  }
 
   return {
     fullCanvas,

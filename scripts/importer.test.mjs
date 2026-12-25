@@ -2838,3 +2838,191 @@ test('commitImportBatch tolerates 404 import-manifest.json and handles jpg fullE
   assert.equal(result.updatedManifest.version, 1);
   assert.equal(result.updatedManifest.sourceHashes['4'.repeat(64)].cardId, 'custom-old');
 });
+
+// ============================================================================
+// Final Fix Wave Regressions (V1.24)
+// ============================================================================
+
+test('POST /api/identify-card preserves Gemini 429/503 with sanitized Retry-After and maps 500 to 502', async () => {
+  const mock429 = createMockFetch({
+    geminiHandler: () =>
+      new Response(`rate limited ${TEST_GEMINI_KEY}`, {
+        status: 429,
+        headers: { 'Retry-After': '3' }
+      })
+  });
+  const worker429 = createWorkerHandler({ fetchImpl: mock429.fetchImpl });
+  const res429 = await worker429.fetch(makeIdentifyRequest(), DEFAULT_ENV, {});
+  assert.equal(res429.status, 429);
+  assert.equal(res429.headers.get('Retry-After'), '3');
+  assert.equal(mock429.state.geminiCalls, 2);
+  const body429 = await res429.text();
+  assert.equal(body429.includes(TEST_GEMINI_KEY), false);
+
+  const mock503Clamp = createMockFetch({
+    geminiHandler: () =>
+      new Response('temporarily unavailable', {
+        status: 503,
+        headers: { 'Retry-After': '120' }
+      })
+  });
+  const worker503 = createWorkerHandler({ fetchImpl: mock503Clamp.fetchImpl });
+  const res503 = await worker503.fetch(makeIdentifyRequest(), DEFAULT_ENV, {});
+  assert.equal(res503.status, 503);
+  assert.equal(res503.headers.get('Retry-After'), '60');
+  assert.equal(mock503Clamp.state.geminiCalls, 2);
+
+  const mockBadRetry = createMockFetch({
+    geminiHandler: () =>
+      new Response('rate limited', {
+        status: 429,
+        headers: { 'Retry-After': 'not-a-number' }
+      })
+  });
+  const workerBadRetry = createWorkerHandler({ fetchImpl: mockBadRetry.fetchImpl });
+  const resBadRetry = await workerBadRetry.fetch(makeIdentifyRequest(), DEFAULT_ENV, {});
+  assert.equal(resBadRetry.status, 429);
+  assert.equal(resBadRetry.headers.get('Retry-After'), null);
+
+  const mock500 = createMockFetch({
+    geminiHandler: () => new Response('upstream failure', { status: 500 })
+  });
+  const worker500 = createWorkerHandler({ fetchImpl: mock500.fetchImpl });
+  const res500 = await worker500.fetch(makeIdentifyRequest(), DEFAULT_ENV, {});
+  assert.equal(res500.status, 502);
+  assert.equal(mock500.state.geminiCalls, 1);
+});
+
+test('POST /api/identify-card ignores thought: true parts and trims whitespace before stripping markdown fences', async () => {
+  const mockThinking = createMockFetch({
+    geminiHandler: () =>
+      makeJsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { thought: true, text: 'Let me check the border and corner stamp carefully...' },
+                { text: `  \n\`\`\`json\n${JSON.stringify(SAMPLE_IDENTIFY_RESULT)}\n\`\`\`  ` }
+              ]
+            }
+          }
+        ]
+      })
+  });
+  const workerThinking = createWorkerHandler({ fetchImpl: mockThinking.fetchImpl });
+  const resThinking = await workerThinking.fetch(makeIdentifyRequest(), DEFAULT_ENV, {});
+  assert.equal(resThinking.status, 200);
+  assert.deepEqual(await resThinking.json(), SAMPLE_IDENTIFY_RESULT);
+
+  const mockPlainFence = createMockFetch({
+    geminiHandler: () =>
+      makeJsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { thought: true, text: 'Internal reasoning text.' },
+                { text: `\n\n\`\`\`\n${JSON.stringify(SAMPLE_IDENTIFY_RESULT)}\n\`\`\`\n` }
+              ]
+            }
+          }
+        ]
+      })
+  });
+  const workerPlain = createWorkerHandler({ fetchImpl: mockPlainFence.fetchImpl });
+  const resPlain = await workerPlain.fetch(makeIdentifyRequest(), DEFAULT_ENV, {});
+  assert.equal(resPlain.status, 200);
+  assert.deepEqual(await resPlain.json(), SAMPLE_IDENTIFY_RESULT);
+});
+
+test('buildImportXmlManifest deduplicates colliding preset exportFilename values on approved records', () => {
+  const records = [
+    {
+      action: 'add-custom',
+      vaultId: 'custom-dd-1',
+      setName: '2026 Topps Neon Marvel',
+      cardNum: '#19',
+      character: 'Daredevil',
+      parallel: 'Red Foil',
+      serial: 'Unnumbered',
+      exportFilename: 'TNM26_19_Daredevil.webp',
+      sourceFilename: 'img1.jpg'
+    },
+    {
+      action: 'add-custom',
+      vaultId: 'custom-dd-2',
+      setName: '2026 Topps Neon Marvel',
+      cardNum: '#19',
+      character: 'Daredevil',
+      parallel: 'Green Foil',
+      serial: 'Unnumbered',
+      exportFilename: 'TNM26_19_Daredevil.webp',
+      sourceFilename: 'img2.jpg'
+    },
+    {
+      action: 'add-custom',
+      vaultId: 'custom-dd-3',
+      setName: '2026 Topps Neon Marvel',
+      cardNum: '#19',
+      character: 'Daredevil',
+      parallel: 'Green Foil',
+      serial: 'Unnumbered',
+      exportFilename: 'tnm26_19_daredevil.webp',
+      sourceFilename: 'img3.jpg'
+    }
+  ];
+
+  const xml = buildImportXmlManifest(records, { generatedAt: '2026-12-25T10:00:00Z' });
+  const exportNames = [...xml.matchAll(/<ExportFilename>([^<]*)<\/ExportFilename>/g)].map((m) => m[1]);
+  assert.equal(exportNames.length, 3);
+  assert.equal(exportNames[0], 'TNM26_19_Daredevil.webp');
+  assert.equal(exportNames[1], 'TNM26_19_Daredevil_green-foil.webp');
+  assert.equal(exportNames[2], 'TNM26_19_Daredevil_2.webp');
+  assert.equal(new Set(exportNames.map((n) => n.toLowerCase())).size, 3);
+});
+
+test('commitImportBatch invokes onChunkCommitted per chunk and attaches partialResult when chunk 2 fails', async () => {
+  const chunkCommittedCalls = [];
+  const server = createFakeGitHubTreeServer({
+    onBlobUpload: (body) => {
+      // Fail all Chunk 2 image blob uploads (records 40..44) with HTTP 500 across all retries.
+      if (/^(FULL|THUMB)_B64_4[0-4]$/.test(String(body?.content || ''))) {
+        return new Response('server error on chunk 2', { status: 500 });
+      }
+      return null;
+    }
+  });
+
+  const records = Array.from({ length: 45 }, (_, i) => makeApprovedRecord(i));
+  let thrown = null;
+  try {
+    await commitImportBatch({
+      ghConfig: { owner: 'devkss', repo: 'kandy-and-hope-marvel-vault', branch: 'main', token: 'ghp_test' },
+      approvedRecords: records,
+      fetchImpl: server.fetchImpl,
+      chunkSize: 40,
+      blobConcurrency: 4,
+      retryBaseMs: 0,
+      onChunkCommitted: async (evt) => {
+        chunkCommittedCalls.push(evt);
+      }
+    });
+  } catch (err) {
+    thrown = err;
+  }
+
+  assert.ok(thrown, 'Expected commitImportBatch to throw when chunk 2 fails');
+  assert.equal(chunkCommittedCalls.length, 1);
+  assert.equal(chunkCommittedCalls[0].chunkIndex, 0);
+  assert.equal(chunkCommittedCalls[0].totalChunks, 2);
+  assert.equal(chunkCommittedCalls[0].chunkRecords.length, 40);
+  assert.equal(chunkCommittedCalls[0].commit.sha, 'commit-sha-1');
+  assert.equal(chunkCommittedCalls[0].uploadedImagePaths.length, 80);
+  assert.equal(chunkCommittedCalls[0].updatedCustomStore.cards.length, 40);
+
+  assert.ok(thrown.partialResult, 'Expected thrown error to include partialResult');
+  assert.equal(thrown.partialResult.commits.length, 1);
+  assert.equal(thrown.partialResult.commits[0].sha, 'commit-sha-1');
+  assert.equal(thrown.partialResult.uploadedImagePaths.length, 80);
+  assert.equal(thrown.partialResult.updatedCustomStore.cards.length, 40);
+});
