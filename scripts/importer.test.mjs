@@ -13,6 +13,17 @@ import {
   extractFilenameHints,
   resolveCardMatch
 } from '../js/importer/catalog-matcher.js';
+import {
+  isTopLevelFileEntry,
+  checkLayer0Skip,
+  computeSha256Hex,
+  hammingDistanceHex64,
+  buildVaultDedupeIndex,
+  checkLayer1Sha256,
+  checkLayer2DHash,
+  checkLayer3And4Canonical,
+  pruneImportManifest
+} from '../js/importer/dedupe.js';
 
 const TEST_PAT = 'ghp_secretTestOwnerToken1234567890';
 const TEST_GEMINI_KEY = 'AIzaSyFakeSecretGeminiKeyValue987654321';
@@ -970,4 +981,475 @@ test('Task 2 review fixes: D6 Devil Dinosaur narrowing/base fallback, Clawed Chr
   assert.equal(dateRes.filenameConflict, null);
   assert.equal(dateRes.flags.includes('filename-conflict'), false);
   assert.equal(dateRes.needsReview, false);
+});
+
+// ============================================================================
+// Task 3: 4-Layer Cross-Directory Deduplication Engine (js/importer/dedupe.js)
+// ============================================================================
+
+test('isTopLevelFileEntry enforces flat folder scanning across FileSystemHandle, webkitRelativePath, and raw strings', () => {
+  assert.equal(isTopLevelFileEntry({ kind: 'file', name: 'card.jpg' }), true);
+  assert.equal(isTopLevelFileEntry({ kind: 'directory', name: 'Ace' }), false);
+  assert.equal(isTopLevelFileEntry({ kind: 'file', webkitRelativePath: 'Chrome/Ace/1353881_front.webp' }), false);
+  assert.equal(isTopLevelFileEntry({ webkitRelativePath: 'Chrome/card.jpg' }), true);
+  assert.equal(isTopLevelFileEntry({ webkitRelativePath: 'Chrome/Ace/1353881_front.webp' }), false);
+  assert.equal(isTopLevelFileEntry({ webkitRelativePath: 'Chrome\\Sub\\a.jpg' }), false);
+  assert.equal(isTopLevelFileEntry({ name: 'bare.jpg', webkitRelativePath: '' }), true);
+  assert.equal(isTopLevelFileEntry('Chrome/card.jpg'), true);
+  assert.equal(isTopLevelFileEntry('card.jpg'), true);
+  assert.equal(isTopLevelFileEntry('Chrome/Ace/1353881_front.webp'), false);
+  assert.equal(isTopLevelFileEntry('Chrome\\Sub\\a.jpg'), false);
+  assert.equal(isTopLevelFileEntry('Chrome/'), false);
+  assert.equal(isTopLevelFileEntry(''), false);
+  assert.equal(isTopLevelFileEntry(null), false);
+});
+
+test('checkLayer0Skip filters non-images, processed prefixes, and Ace back/background artifacts', () => {
+  // Non-image files
+  for (const name of ['manifest.xml', 'notes.txt', 'archive.zip', 'data.json', 'list.csv', 'README']) {
+    const res = checkLayer0Skip(name);
+    assert.equal(res.skip, true, `Expected skip for ${name}`);
+    assert.equal(res.action, 'skip-user');
+    assert.equal(res.reason, 'Skipped: Non-image file');
+  }
+
+  // Allowed image extensions pass
+  for (const name of ['a.jpg', 'b.JPEG', 'c.png', 'd.webp', 'e.heic', 'f.heif', 'g.avif', 'h.bmp']) {
+    assert.deepEqual(checkLayer0Skip(name), { skip: false });
+  }
+
+  // Already-processed prefixes (case-insensitive, followed by _, -, or space)
+  for (const name of ['TCM26_13_BlackCat_72_75.webp', 'tnm26-MM-1-Ghost-Spider.jpg', 'TCS26 138 MoonGirl.png']) {
+    const res = checkLayer0Skip(name);
+    assert.equal(res.skip, true, `Expected prefix skip for ${name}`);
+    assert.equal(res.action, 'skip-prefix');
+    assert.equal(res.reason, 'Skipped: Already processed (prefix)');
+  }
+  assert.deepEqual(checkLayer0Skip('TCM260_photo.jpg'), { skip: false });
+
+  // Ace back / background artifacts
+  for (const name of ['1353881_back.webp', '1353881_back_crop.jpg', 'back.png', 'back_scan.jpg', '1353881_background.webp']) {
+    const res = checkLayer0Skip(name);
+    assert.equal(res.skip, true, `Expected back-artifact skip for ${name}`);
+    assert.equal(res.action, 'skip-back-artifact');
+    assert.equal(res.reason, 'Skipped: Back / Background file');
+  }
+  assert.deepEqual(checkLayer0Skip('Flashback_Spider-Man.jpg'), { skip: false });
+  assert.deepEqual(checkLayer0Skip('1353881_front.webp'), { skip: false });
+});
+
+test('computeSha256Hex and hammingDistanceHex64 compute exact Web Crypto digest and 64-bit Hamming distance', async () => {
+  const bytes = new TextEncoder().encode('abc');
+  const expected = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+  const digestFromUint8 = await computeSha256Hex(bytes);
+  assert.equal(digestFromUint8, expected);
+  assert.equal(await computeSha256Hex(bytes.buffer), expected);
+
+  // Verify sliced Uint8Array with non-zero byteOffset hashes only the view slice
+  const padded = new Uint8Array(bytes.length + 4);
+  padded.set(bytes, 2);
+  const sliced = padded.subarray(2, 2 + bytes.length);
+  assert.equal(await computeSha256Hex(sliced), expected);
+
+  // Known SHA-256 vector for empty bytes
+  assert.equal(
+    await computeSha256Hex(new Uint8Array(0)),
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+  );
+
+  // 64-bit Hamming distance
+  assert.equal(hammingDistanceHex64('0000000000000000', '0000000000000000'), 0);
+  assert.equal(hammingDistanceHex64('0000000000000000', 'ffffffffffffffff'), 64);
+  assert.equal(hammingDistanceHex64('f0e1d2c3b4a59687', 'f0e1d2c3b4a59688'), 4);
+  assert.equal(hammingDistanceHex64('0000000000000000', '000000000000003f'), 6);
+  assert.equal(hammingDistanceHex64('0000000000000000', '000000000000007f'), 7);
+  assert.equal(hammingDistanceHex64('short', '0000000000000000'), Infinity);
+  assert.equal(hammingDistanceHex64('zzzzzzzzzzzzzzzz', '0000000000000000'), Infinity);
+  assert.equal(hammingDistanceHex64(null, '0000000000000000'), Infinity);
+});
+
+test('Layer 1 SHA-256 matches active manifest entries, ignores deleted or missing cards, and detects within-batch dupes', () => {
+  const cards = [
+    { id: 'owned-1', display: 3, set: '2026 Topps Chrome Marvel', cardNum: '#13', character: 'Black Cat', parallel: 'Purple X-Fractor', serial: '72/75', missing: false },
+    { id: 'deleted-1', display: 3, set: '2026 Topps Chrome Marvel', cardNum: '#39', character: 'Gambit', parallel: 'Gold Refractor', serial: '10/50', missing: false },
+    { id: 'missing-1', display: 1, set: '2026 Topps Chrome Marvel', cardNum: '#138', character: 'Moon Girl', parallel: 'SuperFractor', serial: '/1', missing: true },
+    { id: 'flipped-miss', display: 3, set: '2026 Topps Chrome Marvel', cardNum: '#10', character: 'Blade', parallel: 'Gold Refractor', serial: '22/50', missing: false }
+  ];
+  const manifest = {
+    version: 1,
+    updatedAt: 1798020000000,
+    sourceHashes: {
+      ['a'.repeat(64)]: { cardId: 'owned-1', importedAt: 100 },
+      ['b'.repeat(64)]: { cardId: 'deleted-1', importedAt: 100 },
+      ['c'.repeat(64)]: { cardId: 'missing-1', importedAt: 100 },
+      ['d'.repeat(64)]: { cardId: 'ghost-nonexistent', importedAt: 100 },
+      ['e'.repeat(64)]: { cardId: 'flipped-miss', importedAt: 100 }
+    },
+    cropDHashes: {}
+  };
+  const index = buildVaultDedupeIndex({
+    cards,
+    statusOverrides: { 'flipped-miss': { missing: true } },
+    deletedIds: ['deleted-1'],
+    manifest
+  });
+
+  // Active hit (case-insensitive hex)
+  const hit = checkLayer1Sha256('A'.repeat(64), index);
+  assert.equal(hit.matched, true);
+  assert.equal(hit.duplicateStatus, 'exact-file-hash');
+  assert.equal(hit.action, 'skip-sha256');
+  assert.equal(hit.matchedCardId, 'owned-1');
+  assert.equal(hit.matchedCard.id, 'owned-1');
+
+  // Review Focus #1: deleted, missing, nonexistent, and status-overridden-to-missing entries are NOT blocked
+  for (const ch of ['b', 'c', 'd', 'e']) {
+    const miss = checkLayer1Sha256(ch.repeat(64), index);
+    assert.equal(miss.matched, false, `Expected hash ${ch}... to be ignored`);
+    assert.equal(miss.duplicateStatus, 'none');
+  }
+
+  // Within-batch duplicate
+  const batchShaMap = new Map([['f'.repeat(64), { cardId: 'batch-1', sourceFilename: 'first.jpg' }]]);
+  const batchHit = checkLayer1Sha256('F'.repeat(64), index, batchShaMap);
+  assert.equal(batchHit.matched, true);
+  assert.equal(batchHit.duplicateStatus, 'within-batch');
+  assert.equal(batchHit.action, 'skip-duplicate');
+});
+
+test('Layer 2 dHash matches Hamming <= 6, misses at Hamming 7, ignores deleted/missing cards, and catches within-batch', () => {
+  const baseHash = 'f0e1d2c3b4a59680';
+  const ham6Hash = 'f0e1d2c3b4a596bf'; // 0x80 ^ 0xbf = 0x3f -> 6 bits
+  const ham7Hash = 'f0e1d2c3b4a596ff'; // 0x80 ^ 0xff = 0x7f -> 7 bits
+  const deletedHash = '1111111111111111';
+  const batchHash = '2222222222222222';
+
+  const cards = [
+    { id: 'owned-1', display: 3, set: '2026 Topps Chrome Marvel', cardNum: '#13', character: 'Black Cat', parallel: 'Purple X-Fractor', serial: '72/75', missing: false },
+    { id: 'deleted-1', display: 3, set: '2026 Topps Chrome Marvel', cardNum: '#39', character: 'Gambit', parallel: 'Gold Refractor', serial: '10/50', missing: false }
+  ];
+  const manifest = {
+    version: 1,
+    updatedAt: 1798020000000,
+    sourceHashes: {},
+    cropDHashes: {
+      'owned-1': baseHash,
+      'deleted-1': deletedHash
+    }
+  };
+  const index = buildVaultDedupeIndex({ cards, deletedIds: ['deleted-1'], manifest });
+
+  const hit6 = checkLayer2DHash(ham6Hash, index);
+  assert.equal(hit6.matched, true);
+  assert.equal(hit6.distance, 6);
+  assert.equal(hit6.duplicateStatus, 'perceptual-dhash');
+  assert.equal(hit6.matchedCardId, 'owned-1');
+  assert.equal(hit6.matchedCard.id, 'owned-1');
+
+  const miss7 = checkLayer2DHash(ham7Hash, index);
+  assert.equal(miss7.matched, false);
+  assert.equal(miss7.distance, 7);
+  assert.equal(miss7.duplicateStatus, 'none');
+
+  // Review Focus #1: deleted card dHash is ignored
+  const deletedMiss = checkLayer2DHash(deletedHash, index);
+  assert.equal(deletedMiss.matched, false);
+  assert.equal(deletedMiss.duplicateStatus, 'none');
+
+  // Within-batch perceptual match
+  const batchHit = checkLayer2DHash('2222222222222223', index, [{ dHash: batchHash, cardId: 'batch-2' }]);
+  assert.equal(batchHit.matched, true);
+  assert.equal(batchHit.distance, 1);
+  assert.equal(batchHit.duplicateStatus, 'within-batch');
+  assert.equal(batchHit.matchedCardId, 'batch-2');
+});
+
+test('Layer 3 & 4 canonical matcher covers Tiers A-E, cross-display Tier A, serial/parallel normalization, and within-batch dupes', () => {
+  const catalog = loadRealVaultCatalog();
+  const extraCards = [
+    ...catalog.baseCards,
+    {
+      id: 'custom-neon-bc-pink',
+      display: 5,
+      set: '2026 Topps Neon Marvel',
+      cardNum: '#137',
+      character: 'Black Cat',
+      subset: 'Neon Parallel',
+      parallel: 'Pink Foil',
+      serial: '072/250',
+      printRun: 250,
+      missing: false
+    },
+    {
+      id: 'custom-chrome-bc-other-display',
+      display: 1,
+      set: '2026 Topps Chrome Marvel',
+      cardNum: '#13',
+      character: 'Black Cat',
+      subset: 'Base Parallel',
+      parallel: 'Purple X-Fractor',
+      serial: '044/75',
+      printRun: 75,
+      missing: false
+    },
+    {
+      id: 'custom-chrome-mg-deleted',
+      display: 1,
+      set: '2026 Topps Chrome Marvel',
+      cardNum: '#138',
+      character: 'Moon Girl',
+      subset: 'Base Parallel',
+      parallel: 'Green Refractor',
+      serial: '05/99',
+      printRun: 99,
+      missing: false
+    }
+  ];
+
+  // Fill Fanfare #FF-02 via statusOverrides to verify override-driven ownership
+  const statusOverrides = {
+    'kc-101-ff-02-002': { missing: false, serial: 'Unnumbered' }
+  };
+  const index = buildVaultDedupeIndex({
+    cards: extraCards,
+    statusOverrides,
+    deletedIds: ['custom-chrome-mg-deleted']
+  });
+
+  // Tier A — Real vault card match (d3-r5c5 Black Cat #13 Purple X-Fractor 72/75)
+  const tierAReal = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    cardNum: '#13',
+    character: 'Black Cat',
+    parallel: 'Purple X-Fractor',
+    serial: '072/75',
+    printRun: 75
+  }, index);
+  assert.equal(tierAReal.tier, 'A');
+  assert.equal(tierAReal.duplicateStatus, 'tier-a-exact');
+  assert.equal(tierAReal.defaultAction, 'skip-duplicate');
+  assert.equal(tierAReal.needsReview, false);
+  assert.equal(tierAReal.matchedCard.id, 'd3-r5c5');
+
+  // Tier A — Cross-display exact duplicate with serial padding normalization (44/75 == 044/75)
+  const tierA = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3, // different display than custom-chrome-bc-other-display (D1)!
+    cardNum: '#13',
+    character: 'Black Cat',
+    parallel: 'Purple X-Fractor',
+    serial: '44/75',
+    printRun: 75
+  }, index);
+  assert.equal(tierA.tier, 'A');
+  assert.equal(tierA.duplicateStatus, 'tier-a-exact');
+  assert.equal(tierA.defaultAction, 'skip-duplicate');
+  assert.equal(tierA.needsReview, false);
+  assert.equal(tierA.matchedCard.id, 'custom-chrome-bc-other-display');
+
+  // Tier A — Alias equivalence: 'Pink' ≈ 'Pink Foil' and '72/250' == '072/250'
+  const tierAAlias = checkLayer3And4Canonical({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 5,
+    cardNum: '#137',
+    character: 'Black Cat',
+    parallel: 'Pink',
+    serial: '72/250',
+    printRun: 250
+  }, index);
+  assert.equal(tierAAlias.tier, 'A');
+  assert.equal(tierAAlias.duplicateStatus, 'tier-a-exact');
+  assert.equal(tierAAlias.defaultAction, 'skip-duplicate');
+  assert.equal(tierAAlias.needsReview, false);
+  assert.equal(tierAAlias.matchedCard.id, 'custom-neon-bc-pink');
+
+  // Tier B — Same set/cardNum/serial across displays, DIFFERENT parallel
+  const tierB = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    cardNum: '#13',
+    character: 'Black Cat',
+    parallel: 'Purple Shimmer Refractor',
+    serial: '44/75',
+    printRun: 75
+  }, index);
+  assert.equal(tierB.tier, 'B');
+  assert.equal(tierB.duplicateStatus, 'tier-b-serial-collision');
+  assert.equal(tierB.defaultAction, 'skip-duplicate');
+  assert.equal(tierB.needsReview, true);
+  assert.equal(tierB.matchedCard.id, 'custom-chrome-bc-other-display');
+
+  // Tier C — Unnumbered already owned (via statusOverrides making kc-101-ff-02-002 owned)
+  const tierC = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 101,
+    cardNum: '#FF-02',
+    character: 'Agatha Harkness',
+    parallel: 'Fanfare',
+    serial: 'Unnumbered',
+    printRun: null
+  }, index);
+  assert.equal(tierC.tier, 'C');
+  assert.equal(tierC.duplicateStatus, 'tier-c-unnumbered-owned');
+  assert.equal(tierC.defaultAction, 'skip-duplicate');
+  assert.equal(tierC.needsReview, true);
+  assert.equal(tierC.matchedCard.id, 'kc-101-ff-02-002');
+
+  // Tier D — Existing missing rainbow slot (D1 SuperFractor vs Clawed Chrome — SuperFractor)
+  const tierDRainbow = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 1,
+    cardNum: '#138',
+    character: 'Moon Girl',
+    parallel: 'SuperFractor',
+    serial: '1/1',
+    printRun: 1
+  }, index);
+  assert.equal(tierDRainbow.tier, 'D');
+  assert.equal(tierDRainbow.duplicateStatus, 'tier-d-fills-missing-slot');
+  assert.equal(tierDRainbow.defaultAction, 'fill-slot');
+  assert.equal(tierDRainbow.needsReview, false);
+  assert.equal(tierDRainbow.infoPill, '✨ Fills Missing Slot');
+  assert.equal(tierDRainbow.matchedCard.id, 'd1-miss-superfractor');
+
+  const tierDClawed = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 1,
+    cardNum: '#138',
+    character: 'Moon Girl',
+    parallel: 'Clawed Chrome — SuperFractor',
+    serial: '1/1',
+    printRun: 1
+  }, index);
+  assert.equal(tierDClawed.tier, 'D');
+  assert.equal(tierDClawed.defaultAction, 'fill-slot');
+  assert.equal(tierDClawed.matchedCard.id, 'd1-miss-clawed-superfractor');
+
+  // Tier D — Existing missing unnumbered insert slot (D101 Fanfare #FF-01)
+  const tierDInsert = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 101,
+    cardNum: '#FF-01',
+    character: 'Adam Warlock',
+    parallel: 'Fanfare',
+    serial: 'Unnumbered',
+    printRun: null
+  }, index);
+  assert.equal(tierDInsert.tier, 'D');
+  assert.equal(tierDInsert.duplicateStatus, 'tier-d-fills-missing-slot');
+  assert.equal(tierDInsert.defaultAction, 'fill-slot');
+  assert.equal(tierDInsert.needsReview, false);
+  assert.equal(tierDInsert.infoPill, '✨ Fills Missing Slot');
+  assert.equal(tierDInsert.matchedCard.id, 'kc-101-ff-01-001');
+
+  // Tier E — Different serial of same parallel (Moon Girl #138 Yellow Refractor: vault owns 088/275 & 271/275)
+  const tierE = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 1,
+    cardNum: '#138',
+    character: 'Moon Girl',
+    parallel: 'Yellow Refractor',
+    serial: '144/275',
+    printRun: 275
+  }, index);
+  assert.equal(tierE.tier, 'E');
+  assert.equal(tierE.duplicateStatus, 'tier-e-different-serial');
+  assert.equal(tierE.defaultAction, 'add-custom');
+  assert.equal(tierE.needsReview, false);
+  assert.equal(tierE.infoPill, 'You also own 088/275');
+
+  // Deleted card is ignored by canonical index
+  const deletedAllowed = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 1,
+    cardNum: '#138',
+    character: 'Moon Girl',
+    parallel: 'Green Refractor',
+    serial: '5/99',
+    printRun: 99
+  }, index);
+  assert.equal(deletedAllowed.tier, 'none');
+  assert.equal(deletedAllowed.defaultAction, 'add-custom');
+
+  // Layer 4 — Within-batch duplicate (numbered Tier A + unnumbered Tier C before Tier D)
+  const batchMatchNumbered = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    cardNum: '#99',
+    character: 'Iron Man',
+    parallel: 'Gold Refractor',
+    serial: '09/50',
+    printRun: 50
+  }, index, [{
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    cardNum: '#99',
+    character: 'Iron Man',
+    parallel: 'Gold Refractor',
+    serial: '9/50',
+    printRun: 50
+  }]);
+  assert.equal(batchMatchNumbered.tier, 'within-batch');
+  assert.equal(batchMatchNumbered.duplicateStatus, 'within-batch');
+  assert.equal(batchMatchNumbered.defaultAction, 'skip-duplicate');
+  assert.equal(batchMatchNumbered.needsReview, true);
+
+  const batchMatchMissingSlot = checkLayer3And4Canonical({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 101,
+    cardNum: '#FF-01',
+    character: 'Adam Warlock',
+    parallel: 'Fanfare',
+    serial: 'Unnumbered',
+    printRun: null
+  }, index, [{
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 101,
+    cardNum: '#FF-01',
+    character: 'Adam Warlock',
+    parallel: 'Fanfare',
+    serial: 'Unnumbered',
+    printRun: null
+  }]);
+  assert.equal(batchMatchMissingSlot.tier, 'within-batch');
+  assert.equal(batchMatchMissingSlot.defaultAction, 'skip-duplicate');
+  assert.equal(batchMatchMissingSlot.needsReview, true);
+
+  // Strict money-free separation
+  const serialized = JSON.stringify({ tierA, tierB, tierC, tierDRainbow, tierE });
+  assert.equal(serialized.includes('£'), false);
+});
+
+test('pruneImportManifest removes entries for deleted or non-owned cardIds cleanly', () => {
+  const manifest = {
+    version: 1,
+    updatedAt: 1798020000000,
+    sourceHashes: {
+      ['1'.repeat(64)]: { cardId: 'keep-1', importedAt: 100 },
+      ['2'.repeat(64)]: { cardId: 'del-1', importedAt: 100 },
+      ['3'.repeat(64)]: { cardId: 'unowned-1', importedAt: 100 },
+      ['4'.repeat(64)]: { cardId: 'keep-2', importedAt: 200 }
+    },
+    cropDHashes: {
+      'keep-1': 'f0e1d2c3b4a59687',
+      'del-1': '1111111111111111',
+      'unowned-1': '2222222222222222',
+      'keep-2': 'ABCDEF0123456789'
+    }
+  };
+  const ownedSet = new Set(['keep-1', 'keep-2', 'del-1']); // even if del-1 lingers in ownedSet, deletedIdsSet wins
+  const deletedSet = new Set(['del-1']);
+
+  const pruned = pruneImportManifest(manifest, ownedSet, deletedSet);
+  assert.equal(pruned.version, 1);
+  assert.equal(typeof pruned.updatedAt, 'number');
+  assert.deepEqual(Object.keys(pruned.sourceHashes), ['1'.repeat(64), '4'.repeat(64)]);
+  assert.deepEqual(pruned.cropDHashes, {
+    'keep-1': 'f0e1d2c3b4a59687',
+    'keep-2': 'abcdef0123456789'
+  });
+  // Input manifest is not mutated
+  assert.equal(Object.keys(manifest.sourceHashes).length, 4);
+  assert.equal(Object.keys(manifest.cropDHashes).length, 4);
 });
