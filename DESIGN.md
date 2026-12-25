@@ -1,6 +1,6 @@
 # Kandy & Hope's Marvel Card Vault — Code-Level Project Design Document
 
-**Current Version:** `V1.23`  
+**Current Version:** `V1.24`  
 **Audience:** Junior Developers & Maintainers  
 **Hosting:** Cloudflare Workers Static Assets (`marvel.biddyboo.co.uk`, auto-deployed via GitHub Actions) + GitHub Pages mirror (Zero-Build Static SPA)  
 **Cross-Reference Convention:** Every code file (`index.html`, `css/styles.css`, `js/app.js`, `js/data.js`, `js/bios.js`) contains inline **`[DOC §X.Y]`** comment tags that map directly to the sections in this document. Press `Ctrl+Shift+F` in VS Code and search `[DOC §` to jump straight between documentation and code.
@@ -75,21 +75,32 @@
 ```text
 kandy-and-hope-marvel-vault/
 ├── DESIGN.md                        # ← You are here! Code-level design & maintenance guide
-├── index.html                       # Single-page app shell, 7 tab panels & 6 modals
+├── index.html                       # Single-page app shell, 7 tab panels & 8 modals
 ├── docs/
 │   ├── architecture-overview.png    # System architecture infographic (used in DESIGN.md)
 │   └── data-merge-pipeline.png      # Data merge & image waterfall infographic
 ├── css/
 │   └── styles.css                   # Full design system, dual theme, 3D cards, modals & responsive rules
+├── src/
+│   └── worker.js                    # Cloudflare Worker proxy (POST /api/identify-card → Gemini Vision)
 ├── js/
 │   ├── data.js                      # Slimmed master catalog: DISPLAYS, SETS, ODDS, CHASES, CARDS (inline-hydrated)
-│   ├── checklist-ref.json           # Lazy-loaded official 1–200 checklists & parallel/odds catalog (Add Card / Export)
+│   ├── checklist-ref.json           # Lazy-loaded official 1–200 checklists & parallel/odds catalog (Add Card / Export / Import)
 │   ├── bios.js                      # Collapsible Moon Girl & Devil Dinosaur character dossiers
-│   ├── app.js                       # Entire client-side application engine (IIFE)
+│   ├── app.js                       # Entire client-side application engine (IIFE) + VAULT_IMPORT_BRIDGE
+│   ├── importer/                    # Lazy-loaded Batch Card Auto-Import Studio ES modules (money-free)
+│   │   ├── studio.js                # 3-tab Review Queue modal orchestrator & keyboard shortcuts
+│   │   ├── catalog-matcher.js       # Deterministic checklist & Hope rainbow / print-run matcher
+│   │   ├── dedupe.js                # 4-layer cross-directory dedupe (prefix, SHA-256, dHash, canonical)
+│   │   ├── vision-crop.js           # Lazy OpenCV.js / pure-JS homography deskew, serial boost & 4-corner editor
+│   │   ├── xml-export.js            # Standardized TCM26_/TNM26_/TCS26_ filename & XML manifest exporter
+│   │   └── github-batch.js          # Atomic GitHub Git Data API batch committer (<= 40 cards/commit)
 │   ├── collection-status.json       # Live overlay: Owned/Missing toggles, serial & manual GBP overrides
 │   ├── custom-cards.json            # Live overlay: Owner-added custom cards + deletedIds tombstones
+│   ├── import-manifest.json         # Live overlay: Source SHA-256 + crop dHash cross-directory dedupe index
 │   └── valuations.json              # Live overlay: Quarterly/on-demand Gemini Search-grounded GBP estimates
 ├── scripts/
+│   ├── build-cf-output.mjs          # Zero-dep Cloudflare Output v1 builder (excludes src/ & scripts/)
 │   ├── revalue-vault.mjs            # Zero-dep Node 24 market valuation engine (excluded via .assetsignore)
 │   └── revalue-vault.test.mjs       # Automated node:test unit tests for valuation engine
 └── assets/
@@ -110,14 +121,18 @@ kandy-and-hope-marvel-vault/
 ### §3.2 File-by-File Responsibilities
 | File | Approx Size | Role & When You Edit It |
 | :--- | :---: | :--- |
-| `index.html` | ~49 KB | Static DOM skeleton: top bar, hero banner, 7 tab buttons, 7 `<section class="tab-panel">` containers, and 6 modal dialogs (`card-modal`, `gh-modal`, `add-card-modal`, `about-modal`, `gif-lightbox-modal`, `export-modal`). Edit when adding tabs, buttons, or form fields. |
+| `index.html` | ~63 KB | Static DOM skeleton: top bar, hero banner, 7 tab buttons, 7 `<section class="tab-panel">` containers, and 8 modal dialogs (`card-modal`, `gh-modal`, `add-card-modal`, `about-modal`, `gif-lightbox-modal`, `export-modal`, `val-info-modal`, `import-studio-modal`). Edit when adding tabs, buttons, or form fields. |
 | `css/styles.css` | ~83 KB | All visual styling, organized chronologically by feature/version blocks (`V2`–`V1.17`). Uses CSS custom properties so Light ("Bubble Pop") and Dark ("Dark Vault") modes share a single stylesheet. |
 | `js/data.js` | ~485 KB | Compact catalog attaching 5 globals onto `window` (59 displays, 1,142 inline-hydrated cards, 3 set guides, 17 odds rows, 3 chases). |
 | `js/checklist-ref.json` | ~55 KB | Lazy-fetched on demand only when opening **➕ Add Card** or **📊 Export Sheet** (`ensureChecklistRefLoaded()`). Contains official 1–200 checklists and parallel/odds rules. |
 | `js/bios.js` | ~24 KB | Attaches `window.VAULT_CHARACTER_BIOS` (`moon-girl` and `devil-dinosaur`) rendered inside Hope's Rainbow Room. |
 | `js/app.js` | ~172 KB | Application controller: state management, sorting, DOM rendering, GitHub REST API sync, Canvas JPEG processing, Add Card validation, and CSV/TSV export & audit. |
 | `js/collection-status.json` | <5 KB | Small JSON object keyed by `card.id` storing `{ missing, serial, valLow, valHigh, updatedAt }`. Written automatically by the app via GitHub API. |
-| `js/custom-cards.json` | <10 KB | Small JSON object `{ "cards": [...], "deletedIds": [...] }` storing cards added via **➕ Add Card**. Written automatically by the app via GitHub API. |
+| `js/custom-cards.json` | <10 KB | Small JSON object `{ "cards": [...], "deletedIds": [...] }` storing cards added via **➕ Add Card** or **📸 Import Cards**. Written automatically by the app via GitHub API. |
+| `js/import-manifest.json` | <10 KB | Compact overlay `{ version, updatedAt, sourceHashes, cropDHashes }` powering Layer 1 (`SHA-256`) and Layer 2 (`dHash`) cross-directory deduplication. |
+| `src/worker.js` | ~22 KB | Cloudflare Worker proxy (`POST /api/identify-card`) authenticating GitHub push-capable PATs and calling Gemini Vision with the visual field guide (`env.GEMINI_API_KEY`). |
+| `js/importer/` | 6 ESM files | Lazy-loaded, money-free Batch Card Auto-Import Studio (`studio.js`, `catalog-matcher.js`, `dedupe.js`, `vision-crop.js`, `xml-export.js`, `github-batch.js`). |
+| `scripts/build-cf-output.mjs` | ~5 KB | Zero-dependency Cloudflare Output v1 builder emitting `.cloudflare/output/v1/` with `src/` and `scripts/` excluded from static assets. |
 
 ### §3.3 Asset & Photo Naming Conventions
 Every card object defines two path properties:
@@ -295,6 +310,7 @@ sequenceDiagram
 | `#about-modal` | `openAboutModal` | Displays BiddyBoo Software branding and `APP_VERSION`. |
 | `#gif-lightbox-modal` | `openGifLightbox` | Full-screen cinema lightbox for any `.gif-cinema-btn` banner. |
 | `#val-info-modal` | `openValInfoModal`, `buildValuationSummaryText`, `copyValuationSummaryForBuyer` | Values-tab-only `£50+` informed valuation breakdown with Low/Mid/High cards, rationale, comparable highlights, eBay/buyer copy button, and live comp links. |
+| `#import-studio-modal` | `openImportStudio` (`js/importer/studio.js`) | Owner-only (`.gh-only`), lazy-loaded, strictly money-free Batch Card Auto-Import Studio: top-level folder scan, 4-layer cross-directory dedupe, interactive 4-corner crop & serial boost loupe, 3-tab Review Queue, atomic GitHub Tree commit (`github-batch.js`), XML manifest export (`xml-export.js`), and optional post-commit unpriced revaluation trigger via `VAULT_IMPORT_BRIDGE`. |
 
 ---
 
@@ -312,7 +328,7 @@ All surfaces, text colors, borders, and shadows are defined as CSS custom proper
 ### §8.3 Animations & Accessibility (`[DOC §8.3]`)
 * `.gif-cinema-btn` frames use explicit `aspect-ratio` rules (`720/237`, `508/337`, `16/9`, `1/1`) to guarantee **zero Cumulative Layout Shift (CLS)**.
 * Banner scenes play as muted looping H.264 `<video class="vault-anim-video">` elements lazily hydrated via `data-src`/`data-poster` only when their tab or modal is visible, and pause automatically when hidden or when `body.anims-paused` is active (showing `.gif-paused-pill`).
-* All 6 modals share a focus-trap, focus-restore, background scroll-lock (`body.modal-open`), and topmost-only `Escape` manager (`openModalDialog`/`closeModalDialog`). Tabs implement the ARIA `tablist`/`tab`/`tabpanel` keyboard pattern (`ArrowLeft`/`ArrowRight`/`Home`/`End`), and both CSS and `burstConfetti()` respect `prefers-reduced-motion: reduce`.
+* All 8 modals share a focus-trap, focus-restore, background scroll-lock (`body.modal-open`), and topmost-only `Escape` manager (`openModalDialog`/`closeModalDialog`). Tabs implement the ARIA `tablist`/`tab`/`tabpanel` keyboard pattern (`ArrowLeft`/`ArrowRight`/`Home`/`End`), and both CSS and `burstConfetti()` respect `prefers-reduced-motion: reduce`.
 
 ---
 
@@ -327,14 +343,16 @@ python -m http.server 8000
 ```
 
 ### §9.2 Version Bump & Cache-Busting Checklist
-Whenever you modify `index.html`, `css/styles.css`, `js/app.js`, or `js/data.js`, update **all 6 version spots** together:
-1. `index.html`: `<link rel="stylesheet" href="css/styles.css?v=X.YY" />`
-2. `index.html`: `<button ... id="app-version-pill">VX.YY</button>`
-3. `index.html`: `<strong id="about-version-num">VX.YY</strong>`
-4. `index.html`: `<script src="js/data.js?v=X.YY"></script>`
-5. `index.html`: `<script src="js/app.js?v=X.YY"></script>`
-6. `js/app.js`: `const APP_VERSION = 'VX.YY';`
-7. `DESIGN.md`: Update version header and any changed `[DOC §...]` sections.
+Whenever you modify `index.html`, `css/styles.css`, `js/app.js`, or `js/data.js`, update **all 9 version spots** together:
+1. `index.html`: header comment (`V1.XX`)
+2. `index.html`: `<link rel="stylesheet" href="css/styles.css?v=1.XX" />`
+3. `index.html`: `<script defer src="js/data.js?v=1.XX"></script>`
+4. `index.html`: `<script defer src="js/bios.js?v=1.XX"></script>`
+5. `index.html`: `<script defer src="js/app.js?v=1.XX"></script>`
+6. `index.html`: `<button ... id="app-version-pill">V1.XX</button>`
+7. `index.html`: `<strong id="about-version-num">V1.XX</strong>`
+8. `js/app.js`: header comment (`V1.XX`) and `const APP_VERSION = 'V1.XX';`
+9. `DESIGN.md`: `**Current Version:** \`V1.XX\`` and any changed `[DOC §...]` sections.
 
 ### §9.3 Recipe: Adding a New Display Section or Set Safely
 1. Add the display metadata object to `window.VAULT_DISPLAYS` in `js/data.js` (assigning the next unused ID in the appropriate range).

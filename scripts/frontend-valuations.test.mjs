@@ -1029,3 +1029,84 @@ test('single-card Photo Swap surfaces saveCustomCardsToGitHub failure when recom
   assert.match(statusEl.textContent, /Upload failed.*custom-cards\.json sync boom/i, 'Failure syncing recommendedPath change must surface to modal-upload-status');
   assert.match(statusEl.className, /\berr\b/);
 });
+
+// ============================================================================
+// Task 7: Import Studio Review Queue UI, .gh-only Gating, Zero-GBP & V1.24 Bump
+// ============================================================================
+
+test('index.html gates #open-import-studio-btn with .gh-only, keeps Load Folder, lazy-loads importer, and isolates #import-studio-modal from GBP', () => {
+  const html = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf8');
+
+  // 1. Owner-only button next to #add-card-btn inside .top-actions
+  const btnMatch = html.match(/<button\b[^>]*id="open-import-studio-btn"[^>]*>/i);
+  assert.ok(btnMatch, '#open-import-studio-btn must exist in index.html');
+  assert.match(btnMatch[0], /class="[^"]*\bgh-only\b[^"]*"/, '#open-import-studio-btn must carry class gh-only');
+  const addIdx = html.indexOf('id="add-card-btn"');
+  const impIdx = html.indexOf('id="open-import-studio-btn"');
+  assert.ok(addIdx !== -1 && impIdx > addIdx && impIdx - addIdx < 260, '#open-import-studio-btn must appear right next to #add-card-btn');
+  assert.ok(html.includes('id="load-folder-btn"'), 'Existing #load-folder-btn must remain intact');
+
+  // 2. Zero eager importer JS or OpenCV.js script tags in index.html
+  assert.doesNotMatch(html, /<script\b[^>]*src="[^"]*js\/importer\//i, 'index.html must not eagerly load js/importer/*');
+  assert.doesNotMatch(html, /<script\b[^>]*src="[^"]*opencv/i, 'index.html must not eagerly load OpenCV.js');
+
+  // 3. #import-studio-modal exists with strict money-free isolation
+  const modalStart = html.indexOf('id="import-studio-modal"');
+  assert.ok(modalStart !== -1, '#import-studio-modal must exist in index.html');
+  const nextTopBtnIdx = html.indexOf('id="back-to-top-btn"', modalStart);
+  const modalSlice = html.slice(modalStart, nextTopBtnIdx !== -1 ? nextTopBtnIdx : html.length);
+  assert.equal(modalSlice.includes('£'), false, '#import-studio-modal markup must contain zero £ currency strings');
+  assert.doesNotMatch(modalSlice, /val-low|val-high|val-kpi|val-basis/i, '#import-studio-modal must contain zero valuation fields or badges');
+  assert.ok(modalSlice.includes('id="import-choose-folder-btn"'), 'Missing Choose Folder button');
+  assert.ok(modalSlice.includes('id="import-choose-files-btn"'), 'Missing Choose Files button');
+  assert.ok(modalSlice.includes('id="import-set-select"'), 'Missing Default Set Selector');
+  assert.ok(modalSlice.includes('id="import-write-local-chk"'), 'Missing optional local write-back checkbox');
+  assert.match(modalSlice, /id="import-write-local-chk"(?![^>]*\bchecked\b)/i, 'Local write-back checkbox must be unchecked by default');
+  assert.ok(modalSlice.includes('id="import-commit-btn"'), 'Missing Commit CTA button');
+  assert.ok(modalSlice.includes('id="import-export-xml-btn"'), 'Missing Export XML Manifest button');
+  assert.ok(modalSlice.includes('id="import-price-new-btn"'), 'Missing post-commit Price Newly Imported Cards button');
+});
+
+test('js/importer/studio.js enforces strict money-free isolation, top-level filtering, commit lock, and baseCards manifest pruning', () => {
+  const studioPath = path.join(process.cwd(), 'js', 'importer', 'studio.js');
+  assert.equal(fs.existsSync(studioPath), true, 'js/importer/studio.js must exist');
+  const src = fs.readFileSync(studioPath, 'utf8');
+
+  assert.match(src, /export\s+async\s+function\s+openImportStudio\s*\(/, 'studio.js must export async function openImportStudio()');
+  assert.equal(src.includes('£'), false, 'studio.js must contain zero £ currency strings');
+  for (const forbidden of ['fmtGBP', 'getCardValMeta', 'getCardValBounds', 'cardVal(', 'sumVals(']) {
+    assert.equal(src.includes(forbidden), false, `studio.js must not reference ${forbidden}`);
+  }
+  assert.ok(src.includes('isTopLevelFileEntry'), 'studio.js must enforce top-level file filtering via isTopLevelFileEntry');
+  assert.ok(src.includes('withRepoCommitLock'), 'studio.js must wrap commitImportBatch + applyCommittedBatch inside withRepoCommitLock');
+  assert.ok(src.includes('baseCards:'), 'studio.js must pass baseCards to commitImportBatch for manifest pruning');
+  assert.ok(src.includes('hasPendingLocalDrift'), 'studio.js must check bridge.hasPendingLocalDrift()');
+  assert.ok(src.includes('dispatchUnpricedRevaluation'), 'studio.js must wire post-commit button to dispatchUnpricedRevaluation()');
+});
+
+test('All V1.24 release version markers match across index.html (7), js/app.js (2), and DESIGN.md', () => {
+  const html = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(process.cwd(), 'js', 'app.js'), 'utf8');
+  const designMd = fs.readFileSync(path.join(process.cwd(), 'DESIGN.md'), 'utf8');
+
+  // 7 markers in index.html
+  assert.match(html, /SPA Shell \(V1\.24\)/, 'index.html header comment must be V1.24');
+  assert.match(html, /href="css\/styles\.css\?v=1\.24"/, 'css/styles.css query must be ?v=1.24');
+  assert.match(html, /src="js\/data\.js\?v=1\.24"/, 'js/data.js query must be ?v=1.24');
+  assert.match(html, /src="js\/bios\.js\?v=1\.24"/, 'js/bios.js query must be ?v=1.24');
+  assert.match(html, /src="js\/app\.js\?v=1\.24"/, 'js/app.js query must be ?v=1.24');
+  assert.match(html, /id="app-version-pill"[^>]*>V1\.24</, '#app-version-pill must show V1.24');
+  assert.match(html, /id="about-version-num"[^>]*>V1\.24</, '#about-version-num must show V1.24');
+
+  // 2 markers in js/app.js
+  assert.match(appJs, /Main Application Engine \(V1\.24\)/, 'js/app.js header comment must be V1.24');
+  assert.match(appJs, /const APP_VERSION = 'V1\.24';/, 'APP_VERSION must be V1.24');
+
+  // DESIGN.md marker & updated architecture references
+  assert.match(designMd, /\*\*Current Version:\*\* `V1\.24`/, 'DESIGN.md current version must be V1.24');
+  assert.ok(designMd.includes('#import-studio-modal'), 'DESIGN.md must document Modal 8 (#import-studio-modal)');
+  assert.ok(designMd.includes('src/worker.js'), 'DESIGN.md must document src/worker.js');
+  assert.ok(designMd.includes('js/importer/'), 'DESIGN.md must document js/importer/');
+  assert.ok(designMd.includes('js/import-manifest.json'), 'DESIGN.md must document js/import-manifest.json');
+  assert.ok(designMd.includes('scripts/build-cf-output.mjs'), 'DESIGN.md must document scripts/build-cf-output.mjs');
+});

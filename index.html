@@ -1,5 +1,5 @@
 <!-- ==========================================================================
-     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.23)
+     Kandy & Hope's Marvel Card Vault — SPA Shell (V1.24)
      [DOC §3.2] See DESIGN.md at repository root for full code-level architecture.
      Search "[DOC §" across index.html, css/styles.css, js/app.js & js/data.js.
      ========================================================================== -->
@@ -13,11 +13,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&family=JetBrains+Mono:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/styles.css?v=1.23" />
+  <link rel="stylesheet" href="css/styles.css?v=1.24" />
   <!-- [DOC §3.2 & §9.2] Deferred Script Load Order: data.js -> bios.js -> app.js (bump ?v= on release) -->
-  <script defer src="js/data.js?v=1.23"></script>
-  <script defer src="js/bios.js?v=1.23"></script>
-  <script defer src="js/app.js?v=1.23.1"></script>
+  <script defer src="js/data.js?v=1.24"></script>
+  <script defer src="js/bios.js?v=1.24"></script>
+  <script defer src="js/app.js?v=1.24"></script>
 </head>
 <body>
   <script>try{if(localStorage.getItem('kh_vault_theme_v1')==='dark')document.body.classList.add('dark-vault');}catch(_){}</script>
@@ -37,11 +37,12 @@
       <div class="brand-pill">
         <span class="brand-dot"></span>
         <span>Kandy &amp; Hope's Marvel Card Vault · 2026 Edition</span>
-        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.23</button>
+        <button type="button" id="app-version-pill" class="version-chip" title="About &amp; Version Info">V1.24</button>
       </div>
       <div class="top-actions">
         <span id="photo-progress-badge" class="pill">0 / 180 Real Photos Loaded</span>
         <button type="button" id="add-card-btn" class="btn btn-primary gh-only">➕ Add Card</button>
+        <button type="button" id="open-import-studio-btn" class="btn btn-primary gh-only">📸 Import Cards</button>
         <button type="button" id="export-sheet-btn" class="btn btn-soft gh-only" title="Export all card data to a spreadsheet for Google Sheets or Excel">📊 Export Sheet</button>
         <button type="button" id="about-btn" class="btn btn-soft">ℹ️ About</button>
         <button type="button" id="gh-drift-btn" class="btn btn-warn-sync" hidden title="Some local changes have not been pushed to GitHub yet">⚠️ Sync Local Changes</button>
@@ -848,7 +849,7 @@
       </div>
 
       <div class="about-version-row">
-        <span class="about-version-badge">Version <strong id="about-version-num">V1.23</strong></span>
+        <span class="about-version-badge">Version <strong id="about-version-num">V1.24</strong></span>
         <span class="about-meta-dot">•</span>
         <span class="about-edition-text">2026 Chrome &amp; Neon Marvel Edition</span>
       </div>
@@ -958,6 +959,277 @@
         <div id="val-info-reaudit-status" class="upload-status val-agent-status" aria-live="polite" hidden></div>
         <div id="val-info-links" class="comp-links-row"></div>
       </div>
+    </div>
+  </div>
+
+  <!-- [DOC §7.5] Modal 8: Batch Card Auto-Import Studio (Owner-Only, Lazy-Loaded, Money-Free) -->
+  <div id="import-studio-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="import-studio-title">
+    <div class="modal-box import-studio-box">
+      <button type="button" id="import-studio-close-btn" class="modal-close" aria-label="Close Import Studio">✕</button>
+
+      <div class="import-header">
+        <div class="import-header-pills">
+          <span class="pill pill-cyan">📸 Batch Card Auto-Import Studio</span>
+          <span id="import-cv-status" class="pill import-cv-pill">Initializing vision engine...</span>
+        </div>
+        <h2 id="import-studio-title" style="font-family:'Fredoka',sans-serif;font-size:1.75rem;margin:6px 0 4px;">Auto-Import &amp; Review Cards</h2>
+        <p class="import-header-sub">
+          Scans top-level photos from a folder or selection, skips duplicates before calling AI, auto-crops &amp; enhances cards, and commits approved cards atomically to GitHub.
+        </p>
+      </div>
+
+      <div id="import-drift-banner" class="import-banner import-banner-warn" role="status" hidden>
+        ⚠️ You have unsynced local changes in this browser. Unrelated local edits are preserved safely on commit, or sync them first in <strong>GitHub Sync</strong>.
+      </div>
+
+      <!-- Step 1: Folder Selection & Pipeline Options -->
+      <section id="import-step1" class="import-step1">
+        <div id="import-dropzone" class="import-dropzone" tabindex="0" role="region" aria-label="Drop card photos or choose a folder">
+          <div class="import-dropzone-icon" aria-hidden="true">📂</div>
+          <div class="import-dropzone-copy">
+            <strong>Drop card photos here</strong> or pick a folder / files (top-level folder files only — subfolders are skipped automatically).
+          </div>
+          <div class="import-dropzone-actions">
+            <button type="button" id="import-choose-folder-btn" class="btn btn-primary">📁 Choose Folder</button>
+            <button type="button" id="import-choose-files-btn" class="btn btn-soft">📄 Choose Files</button>
+          </div>
+          <input type="file" id="import-folder-input" webkitdirectory directory multiple hidden />
+          <input type="file" id="import-files-input" accept="image/*" multiple hidden />
+        </div>
+
+        <div class="import-options-row">
+          <div class="form-group import-set-group">
+            <label for="import-set-select">Default Set</label>
+            <select id="import-set-select">
+              <option value="auto" selected>Auto-Detect (Recommended)</option>
+              <option value="2026 Topps Chrome Marvel">2026 Topps Chrome Marvel</option>
+              <option value="2026 Topps Neon Marvel">2026 Topps Neon Marvel</option>
+              <option value="2026 Topps Chrome Marvel Sapphire">2026 Topps Chrome Marvel Sapphire</option>
+            </select>
+          </div>
+          <label class="staged-opt-label import-write-local-label" for="import-write-local-chk">
+            <input type="checkbox" id="import-write-local-chk" disabled />
+            <span>On commit, also save renamed copies (<code>TCM26_</code>/<code>TNM26_</code>) for approved cards + XML into selected folder</span>
+          </label>
+        </div>
+
+        <div id="import-progress-wrap" class="import-progress-wrap" hidden>
+          <div class="import-progress-top">
+            <div>
+              <strong id="import-progress-label">Scanning...</strong>
+              <span id="import-progress-count" class="import-progress-count">0 / 0</span>
+            </div>
+            <button type="button" id="import-cancel-btn" class="btn btn-soft" style="padding:6px 13px;font-size:0.78rem;">⏸ Pause / Cancel</button>
+          </div>
+          <div class="import-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="import-progress-track">
+            <div id="import-progress-fill" class="import-progress-fill" style="width:0%;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 2: 3-Tab Fast Review Queue -->
+      <section id="import-step2" class="import-step2" hidden>
+        <div class="import-queue-tabs" role="tablist" aria-label="Import Review Queue">
+          <button type="button" id="import-tab-review" class="import-qtab active" role="tab" aria-selected="true" aria-controls="import-pane-review" data-import-tab="review">
+            ⚠️ Needs Review (<span id="import-count-review">0</span>)
+          </button>
+          <button type="button" id="import-tab-ready" class="import-qtab" role="tab" aria-selected="false" aria-controls="import-pane-ready" data-import-tab="ready">
+            ✅ Ready to Import (<span id="import-count-ready">0</span>)
+          </button>
+          <button type="button" id="import-tab-skipped" class="import-qtab" role="tab" aria-selected="false" aria-controls="import-pane-skipped" data-import-tab="skipped">
+            ⏭️ Skipped / Already in Vault (<span id="import-count-skipped">0</span>)
+          </button>
+        </div>
+
+        <!-- Tab 1: Needs Review (Split Editor) -->
+        <div id="import-pane-review" class="import-pane" role="tabpanel" aria-labelledby="import-tab-review">
+          <div id="import-review-empty" class="import-empty-state" hidden>
+            🎉 No cards waiting in Needs Review! Check <strong>Ready to Import</strong> or commit your approved cards below.
+          </div>
+
+          <div id="import-split-editor" class="import-split-editor" hidden>
+            <!-- Left Pane: Crop Canvas, Warped Preview, Enhancements & 3x Serial Loupe -->
+            <div class="import-editor-left">
+              <div class="import-canvas-pair">
+                <div class="import-canvas-box">
+                  <div class="import-pane-label">Interactive 4-Corner Crop</div>
+                  <canvas id="import-crop-canvas" width="460" height="460" class="import-crop-canvas"></canvas>
+                </div>
+                <div class="import-preview-box">
+                  <div class="import-pane-label">Warped Output Preview</div>
+                  <div class="import-warped-frame">
+                    <img id="import-warped-preview" alt="Warped card preview" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="import-crop-toolbar">
+                <button type="button" id="import-rotate-btn" class="btn btn-soft" style="padding:6px 11px;font-size:0.78rem;">↻ Rotate 90°</button>
+                <button type="button" id="import-reset-crop-btn" class="btn btn-soft" style="padding:6px 11px;font-size:0.78rem;">↺ Reset Auto-Crop</button>
+                <label class="staged-opt-label import-inline-chk">
+                  <input type="checkbox" id="import-full-img-chk" />
+                  Use Full Image (Already Cropped)
+                </label>
+              </div>
+
+              <div class="import-enhance-toolbar">
+                <label class="staged-opt-label import-inline-chk">
+                  <input type="checkbox" id="import-enhance-chk" checked />
+                  ✨ Enhance Card
+                </label>
+                <label class="staged-opt-label import-inline-chk">
+                  <input type="checkbox" id="import-boost-serial-chk" checked />
+                  🔍 Boost Serial Readability
+                </label>
+              </div>
+
+              <div id="import-serial-loupe-wrap" class="import-loupe-wrap" hidden>
+                <div class="import-pane-label">3× Serial Loupe (Before vs Enhanced)</div>
+                <div class="import-loupe-grid">
+                  <div class="import-loupe-cell">
+                    <span>Before</span>
+                    <img id="import-loupe-before" alt="Serial zoom before enhancement" />
+                  </div>
+                  <div class="import-loupe-cell">
+                    <span>Enhanced</span>
+                    <img id="import-loupe-after" alt="Serial zoom after enhancement" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right Pane: Existing Match, Advisories, Checklist Form & Actions -->
+            <div class="import-editor-right">
+              <div class="import-item-head">
+                <div class="import-item-file" id="import-ed-filename"></div>
+                <div class="import-item-badges" id="import-ed-badges"></div>
+              </div>
+
+              <div id="import-existing-match" class="import-existing-match" hidden>
+                <img id="import-match-thumb" alt="Existing vault card" class="import-match-thumb" />
+                <div class="import-match-body">
+                  <div class="import-match-label">Existing Vault Match</div>
+                  <div id="import-match-title" class="import-match-title"></div>
+                  <div id="import-match-meta" class="import-match-meta"></div>
+                  <div id="import-match-reason" class="import-match-reason"></div>
+                </div>
+              </div>
+
+              <div id="import-advisories" class="import-advisories" hidden></div>
+
+              <div class="form-group">
+                <label for="import-ed-action">Action</label>
+                <select id="import-ed-action">
+                  <option value="add-custom">Add New Card</option>
+                  <option value="fill-slot">Fill Missing Slot</option>
+                  <option value="replace-photo">Replace Existing Photo</option>
+                  <option value="skip">Skip</option>
+                </select>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="import-ed-set">Set *</label>
+                  <select id="import-ed-set">
+                    <option value="2026 Topps Chrome Marvel">2026 Topps Chrome Marvel</option>
+                    <option value="2026 Topps Neon Marvel">2026 Topps Neon Marvel</option>
+                    <option value="2026 Topps Chrome Marvel Sapphire">2026 Topps Chrome Marvel Sapphire</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="import-ed-display">Section / Display *</label>
+                  <select id="import-ed-display"></select>
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="import-ed-cardnum">Card # *</label>
+                  <input type="text" id="import-ed-cardnum" placeholder="e.g. #13, #FF-50" />
+                </div>
+                <div class="form-group">
+                  <label for="import-ed-character">Character *</label>
+                  <input type="text" id="import-ed-character" list="import-characters-list" placeholder="e.g. Wolverine" />
+                  <datalist id="import-characters-list"></datalist>
+                </div>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="import-ed-artist">Artist (Optional)</label>
+                  <input type="text" id="import-ed-artist" placeholder="e.g. Rose Besch" />
+                </div>
+                <div class="form-group">
+                  <label for="import-ed-serial">Serial</label>
+                  <input type="text" id="import-ed-serial" placeholder="e.g. 40/50 or Unnumbered" />
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="import-ed-parallel-pick">Parallel (Narrowed by Print Run)</label>
+                <select id="import-ed-parallel-pick"></select>
+              </div>
+
+              <div class="form-row-2">
+                <div class="form-group">
+                  <label for="import-ed-parallel">Parallel Name</label>
+                  <input type="text" id="import-ed-parallel" placeholder="Exact official parallel name" />
+                </div>
+                <div class="form-group">
+                  <label for="import-ed-orientation">Orientation</label>
+                  <select id="import-ed-orientation">
+                    <option value="portrait">Portrait (Standard)</option>
+                    <option value="landscape">Landscape (Horizontal)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div id="import-ed-validation" class="add-validation-box" hidden></div>
+
+              <div class="import-editor-footer">
+                <div class="import-nav-pair">
+                  <button type="button" id="import-prev-btn" class="btn btn-soft" style="padding:8px 12px;font-size:0.8rem;" title="Previous (ArrowLeft)">← Prev</button>
+                  <button type="button" id="import-next-btn" class="btn btn-soft" style="padding:8px 12px;font-size:0.8rem;" title="Next (ArrowRight)">Next →</button>
+                </div>
+                <div class="import-decision-pair">
+                  <button type="button" id="import-skip-btn" class="btn btn-danger-soft" style="padding:8px 14px;font-size:0.82rem;">⏭️ Skip (S)</button>
+                  <button type="button" id="import-approve-btn" class="btn btn-success" style="padding:8px 16px;font-size:0.82rem;">✅ Approve &amp; Next (Enter)</button>
+                </div>
+              </div>
+              <p class="import-shortcut-hint">Shortcuts: <strong>Enter</strong> Approve &amp; Next · <strong>S</strong> Skip · <strong>← / →</strong> Navigate</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Ready to Import (Contact Sheet) -->
+        <div id="import-pane-ready" class="import-pane" role="tabpanel" aria-labelledby="import-tab-ready" hidden>
+          <div id="import-ready-empty" class="import-empty-state" hidden>
+            No cards ready to import yet. Review flagged cards or choose another folder.
+          </div>
+          <div id="import-ready-grid" class="import-contact-grid"></div>
+        </div>
+
+        <!-- Tab 3: Skipped / Already in Vault -->
+        <div id="import-pane-skipped" class="import-pane" role="tabpanel" aria-labelledby="import-tab-skipped" hidden>
+          <div id="import-skipped-empty" class="import-empty-state" hidden>
+            No skipped files in this batch.
+          </div>
+          <div id="import-skipped-list" class="import-skipped-list"></div>
+        </div>
+      </section>
+
+      <!-- Step 3: Commit & XML Export Footer -->
+      <section id="import-step3" class="import-step3">
+        <div id="import-commit-status" class="upload-status import-commit-status" aria-live="polite"></div>
+        <div class="import-commit-bar">
+          <button type="button" id="import-commit-btn" class="btn btn-success" disabled>☁️ Commit 0 Approved Cards to Vault</button>
+          <button type="button" id="import-export-xml-btn" class="btn btn-soft" disabled>📄 Export XML Manifest</button>
+        </div>
+        <div id="import-post-commit-banner" class="import-post-commit-banner" hidden>
+          <div id="import-post-commit-text" class="import-post-commit-text"></div>
+          <button type="button" id="import-price-new-btn" class="btn btn-primary" hidden>⚡ Price Newly Imported Cards</button>
+        </div>
+      </section>
     </div>
   </div>
 
