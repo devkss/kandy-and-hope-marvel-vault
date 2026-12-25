@@ -1,7 +1,10 @@
 export default {
   worker: {
     name: "marvel-vault",
-    compatibilityDate: "2026-12-20",
+    compatibilityDate: "2026-12-25",
+    assets: {
+      runWorkerFirst: ["/api/*"],
+    },
     observability: {
       enabled: true,
       traces: {

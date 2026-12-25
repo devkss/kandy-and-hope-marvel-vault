@@ -4,6 +4,7 @@
 .gitignore
 docs
 scripts
+src
 DESIGN.md
 README.md
 CARD_NAMING_GUIDE.csv

@@ -9,6 +9,7 @@ on:
       - 'CARD_NAMING_GUIDE.csv'
       - 'docs/**'
       - 'scripts/**'
+      - '!scripts/build-cf-output.mjs'
   workflow_dispatch:
 
 permissions:
@@ -32,8 +33,10 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Deploy static assets with cf
-        run: npx -y cf@1.2.0 deploy .
+      - name: Deploy Worker & static assets with cf
+        run: |
+          node scripts/build-cf-output.mjs
+          npx -y cf@1.2.0 deploy --prebuilt
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

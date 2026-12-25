@@ -90,7 +90,9 @@ jobs:
 
       - name: Deploy updated valuations to Cloudflare
         if: steps.commit_vals.outputs.changed == 'true'
-        run: npx -y cf@1.2.0 deploy .
+        run: |
+          node scripts/build-cf-output.mjs
+          npx -y cf@1.2.0 deploy --prebuilt
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
