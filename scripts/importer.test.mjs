@@ -880,3 +880,94 @@ test('resolveCardMatch matches Artist/Voice Autographs, landscape sets, NotKnown
   assert.equal('valHigh' in conflict, false);
   assert.equal(serialized.includes('£'), false);
 });
+
+test('Task 2 review fixes: D6 Devil Dinosaur narrowing/base fallback, Clawed Chrome prefix preservation, and date-stamped filenames', () => {
+  const catalog = loadRealVaultCatalog();
+
+  // Fix 1a: D6 Devil Dinosaur with Marvel Snap cue narrows to #MS-19 (not silently #PAA-1)
+  const d6Snap = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 6,
+    subsetName: 'Neon Insert',
+    character: 'Devil Dinosaur',
+    parallelGuess: 'Marvel Snap Die-Cut Foil',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.equal(d6Snap.cardNum, '#MS-19');
+  assert.equal(d6Snap.character, 'Devil Dinosaur');
+  assert.equal(d6Snap.checklistMatch, true);
+  assert.equal(d6Snap.needsReview, false);
+  assert.deepEqual(d6Snap.flags, []);
+
+  // Fix 1b: D6 Devil Dinosaur without specific insert cue propagates ambiguous-checklist-match + needsReview
+  const d6Ambig = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 6,
+    subsetName: 'Neon Insert',
+    character: 'Devil Dinosaur',
+    parallelGuess: 'Neon Insert',
+    serialText: 'Unnumbered',
+    printRun: null
+  }), catalog);
+  assert.ok(d6Ambig.flags.includes('ambiguous-checklist-match'));
+  assert.equal(d6Ambig.needsReview, true);
+
+  // Fix 1c: Numbered Neon D6 base-parallel read keeps Neon baseParallels (no empty insertParallels['6'])
+  const d6NumberedBase = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Neon Marvel',
+    displayId: 6,
+    subsetName: 'Neon Insert',
+    character: 'Devil Dinosaur',
+    parallelGuess: 'Gold Foil',
+    serialText: '12/50',
+    printRun: 50
+  }), catalog);
+  assert.equal(d6NumberedBase.parallel, 'Gold Foil');
+  assert.equal(d6NumberedBase.parallelCandidates.length, 4);
+  assert.ok(d6NumberedBase.parallelCandidates.every(p => p.printRun === 50));
+  assert.equal(d6NumberedBase.flags.includes('parallel-printrun-mismatch'), false);
+
+  // Fix 2: Base parallels preserve 'Clawed Chrome — ' prefix (no unconditional stripping)
+  const clawed1of1 = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Wolverine',
+    parallelGuess: 'Clawed Chrome SuperFractor',
+    serialText: '1/1',
+    printRun: 1
+  }), catalog);
+  assert.equal(clawed1of1.parallel, 'Clawed Chrome — SuperFractor');
+  assert.equal(clawed1of1.flags.includes('low-parallel-confidence'), false);
+
+  const clawed10 = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Wolverine',
+    parallelGuess: 'Clawed Chrome',
+    serialText: '05/10',
+    printRun: 10
+  }), catalog);
+  assert.equal(clawed10.parallel, 'Clawed Chrome — Black Wolverine Adamantium');
+  assert.equal(clawed10.flags.includes('low-parallel-confidence'), false);
+
+  // Fix 3: Date-stamped filenames do not extract false serials or trigger filename conflicts
+  assert.equal(extractFilenameHints('2026-01-05_Wolverine.jpg').serial, null);
+  assert.equal(extractFilenameHints('05-10-2026_Wolverine.jpg').serial, null);
+  assert.equal(extractFilenameHints('Wolverine_2020-01-25.jpg').serial, null);
+  assert.equal(extractFilenameHints('2026-01-05_40_50_Wolverine.jpg').serial, '40/50');
+  assert.equal(extractFilenameHints('04-10_Wolverine.jpg').serial, '04/10');
+  assert.equal(extractFilenameHints('card_2026_05-10.jpg').serial, '05/10');
+
+  const dateRes = resolveCardMatch(makeAiResult({
+    setName: '2026 Topps Chrome Marvel',
+    displayId: 3,
+    character: 'Wolverine',
+    parallelGuess: 'Gold Refractor',
+    serialText: '12/50',
+    printRun: 50
+  }), catalog, { sourceFilename: '2026-01-05_Wolverine.jpg' });
+  assert.equal(dateRes.filenameConflict, null);
+  assert.equal(dateRes.flags.includes('filename-conflict'), false);
+  assert.equal(dateRes.needsReview, false);
+});

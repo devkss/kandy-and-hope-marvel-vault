@@ -151,6 +151,13 @@ export function extractFilenameHints(filename) {
     if (denom < 1 || denom > 999 || num < 1 || num > denom) continue;
     // Dash-separated pairs are ambiguous with dates/ratios unless denom is a known Topps print run.
     if (sep === '-' && !KNOWN_PRINT_RUNS.has(denom)) continue;
+    // Skip dash-separated pairs adjacent to a 4-digit year (e.g. 2026-01-05, 05-10-2026).
+    const before = baseName.slice(0, match.index);
+    const after = baseName.slice(match.index + match[0].length);
+    const isDateAdjacent =
+      (match[0].startsWith('-') && /(?:^|[\s_\-.(\[])\d{4}$/.test(before)) ||
+      /^-\d{4}(?=$|[\s_\-.)\]])/.test(after);
+    if (isDateAdjacent) continue;
     serial = formatSerial(num, denom);
     printRun = denom;
     break;
@@ -334,18 +341,16 @@ function normalizeParallelKey(str, subsetTitle) {
   let s = String(str || '').toLowerCase().trim();
   if (!s) return '';
   s = s.replace(/[’‘`]/g, "'").replace(/[–—]/g, '-');
-  // Strip optional leading "<subset> — " prefix so short AI guesses match official full names
+  // Only strip leading "<subset> — " / "<prefix> - " prefixes for insert parallels,
+  // preserving base parallel prefixes such as "Clawed Chrome — ".
   if (subsetTitle) {
     const subLower = String(subsetTitle).toLowerCase().trim();
     if (s.startsWith(subLower)) {
       const rest = s.slice(subLower.length).replace(/^\s*[-:]+\s*/, '').trim();
       if (rest) s = rest;
     }
+    s = s.replace(/^[^-]+\s*-\s+/, '');
   }
-  s = s.replace(/^[^-]+\s*-\s+/, part => {
-    // Only strip when separator is a spaced dash (e.g. "Fanfare - Gold Speckle")
-    return '';
-  });
   s = s
     .replace(/\bray\s+wave\b/g, 'raywave')
     .replace(/\bxfractor\b/g, 'x fractor')
@@ -399,6 +404,57 @@ function rankCandidatesByGuess(guessRaw, candidates, subsetTitle) {
     best: top && top.score > 0 && !isAmbiguous ? top.cand : null,
     isAmbiguous
   };
+}
+
+const INSERT_CUE_STOP_TOKENS = new Set([
+  'insert', 'neon', 'sapphire', 'chrome', 'parallel', 'base', 'foil', 'refractor', 'card', 'the', 'and', 'of'
+]);
+
+function scoreInsertCandidateByCue(card, parallelGuess, subsetName) {
+  const guessNorm = normalizeNameKey(parallelGuess);
+  const subNorm = normalizeNameKey(subsetName);
+  const cardParNorm = normalizeNameKey(card?.parallel || '');
+  const cardSubNorm = normalizeNameKey(card?.subset || '');
+  if (guessNorm && cardParNorm && guessNorm === cardParNorm) return 1000;
+  const queryTokens = new Set(
+    `${guessNorm} ${subNorm}`
+      .split(' ')
+      .filter(t => t && !INSERT_CUE_STOP_TOKENS.has(t))
+  );
+  if (!queryTokens.size) return 0;
+  const targetTokens = new Set(
+    `${cardParNorm} ${cardSubNorm}`
+      .split(' ')
+      .filter(t => t && !INSERT_CUE_STOP_TOKENS.has(t))
+  );
+  let score = 0;
+  for (const t of queryTokens) {
+    if (targetTokens.has(t)) score++;
+  }
+  return score;
+}
+
+function narrowInsertMatchesByCue(matches, cardNumHint, parallelGuess, subsetName) {
+  if (matches.length <= 1) {
+    return { card: matches[0] || null, ambiguous: false, hasCue: matches.length === 1 };
+  }
+  if (cardNumHint) {
+    const hintKey = cardNumHint.toUpperCase();
+    const byHint = matches.find(m => String(m.cardNum || '').toUpperCase() === hintKey);
+    if (byHint) return { card: byHint, ambiguous: false, hasCue: true };
+  }
+  const scored = matches.map((card, idx) => ({
+    card,
+    idx,
+    score: scoreInsertCandidateByCue(card, parallelGuess, subsetName)
+  }));
+  scored.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const top = scored[0];
+  const second = scored[1];
+  if (top.score > 0 && (!second || top.score > second.score)) {
+    return { card: top.card, ambiguous: false, hasCue: true };
+  }
+  return { card: top.card, ambiguous: true, hasCue: top.score > 0 };
 }
 
 function pickCardNumDisambiguated(matches, cardNumHint) {
@@ -501,6 +557,9 @@ export function resolveCardMatch(aiResult, catalog, options = {}) {
     return lookupEntriesByName(rawChar, baseEntries, e => e.character);
   };
 
+  const rawParallelGuess = String(ai.parallelGuess || '').trim();
+  const rawSubsetName = String(ai.subsetName || '').trim();
+
   const lookupInsertForDisplay = (targetDisplayId) => {
     const sectionCards = baseCards.filter(
       c => c.display === targetDisplayId && (!c.set || c.set === setName)
@@ -510,39 +569,39 @@ export function resolveCardMatch(aiResult, catalog, options = {}) {
     if (ARTIST_FIRST_DISPLAYS.has(targetDisplayId) && rawArtist) {
       const artRes = lookupEntriesByName(rawArtist, sectionCards, c => c.artist || '');
       if (artRes.matches.length === 1) {
-        return { card: artRes.matches[0], ambiguous: false };
+        return { card: artRes.matches[0], ambiguous: false, hasCue: true };
       }
       if (artRes.matches.length > 1) {
         if (rawChar) {
           const charNarrow = lookupEntriesByName(rawChar, artRes.matches, c => c.character || '');
           if (charNarrow.matches.length === 1) {
-            return { card: charNarrow.matches[0], ambiguous: false };
+            return { card: charNarrow.matches[0], ambiguous: false, hasCue: true };
           }
           if (charNarrow.matches.length > 1) {
-            return { card: pickCardNumDisambiguated(charNarrow.matches, filenameHints.cardNumHint), ambiguous: true };
+            return narrowInsertMatchesByCue(charNarrow.matches, filenameHints.cardNumHint, rawParallelGuess, rawSubsetName);
           }
         }
-        return { card: null, ambiguous: true };
+        return { card: null, ambiguous: true, hasCue: false };
       }
     }
 
     if (rawChar) {
       const charRes = lookupEntriesByName(rawChar, sectionCards, c => c.character || '');
       if (charRes.matches.length === 1) {
-        return { card: charRes.matches[0], ambiguous: false };
+        return { card: charRes.matches[0], ambiguous: false, hasCue: true };
       }
       if (charRes.matches.length > 1) {
         if (rawArtist) {
           const artNarrow = lookupEntriesByName(rawArtist, charRes.matches, c => c.artist || '');
           if (artNarrow.matches.length === 1) {
-            return { card: artNarrow.matches[0], ambiguous: false };
+            return { card: artNarrow.matches[0], ambiguous: false, hasCue: true };
           }
         }
-        return { card: pickCardNumDisambiguated(charRes.matches, filenameHints.cardNumHint), ambiguous: true };
+        return narrowInsertMatchesByCue(charRes.matches, filenameHints.cardNumHint, rawParallelGuess, rawSubsetName);
       }
     }
 
-    return { card: null, ambiguous: false };
+    return { card: null, ambiguous: false, hasCue: false };
   };
 
   if (displayId === 6) {
@@ -560,12 +619,20 @@ export function resolveCardMatch(aiResult, catalog, options = {}) {
       }
     } else {
       const insHit = lookupInsertForDisplay(6);
-      if (insHit && insHit.card) {
+      // Do not flip a numbered Neon/Sapphire base-parallel read into a D6 insert without a specific insert cue.
+      const shouldUseInsert = Boolean(insHit && insHit.card && (printRun === null || insHit.hasCue));
+      if (shouldUseInsert) {
         cardNum = insHit.card.cardNum;
         character = insHit.card.character;
         artist = rawArtist || insHit.card.artist || null;
         checklistMatch = true;
         isInsert = true;
+        if (insHit.ambiguous) {
+          flags.push('ambiguous-checklist-match');
+          needsReview = true;
+        }
+      } else {
+        isInsert = false;
       }
     }
   } else if (isInsert) {
