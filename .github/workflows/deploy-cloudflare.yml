@@ -3,13 +3,14 @@ name: Deploy to Cloudflare
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - 'README.md'
-      - 'DESIGN.md'
-      - 'CARD_NAMING_GUIDE.csv'
-      - 'docs/**'
-      - 'scripts/**'
-      - '!scripts/build-cf-output.mjs'
+    paths:
+      - '**'
+      - '!README.md'
+      - '!DESIGN.md'
+      - '!CARD_NAMING_GUIDE.csv'
+      - '!docs/**'
+      - '!scripts/**'
+      - 'scripts/build-cf-output.mjs'
   workflow_dispatch:
 
 permissions:
